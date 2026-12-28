@@ -254,6 +254,7 @@ fn proto_nbt_round_trips() {
             entities: Vec::new(),
             noise_biomes: None,
             retrogen: None,
+            terrain_pending: false,
         },
         ctx.registry,
         ctx.biomes,
