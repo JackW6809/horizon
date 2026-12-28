@@ -188,6 +188,7 @@ fn snapshot<'a, N: std::hash::BuildHasher, E: std::hash::BuildHasher>(
 use crate::block_entity_nbt::component as nbt_component;
 use horizon_client_core::nbt_value::string;
 pub use horizon_client_core::nbt_value::{float, number, text};
+use horizon_items::saved_items::drop_undecodable;
 /// Insert or replace a key of a compound tag.
 pub(crate) fn put(tag: &mut Tag, key: &str, value: Tag) {
     if let Tag::Compound(map) = tag {
@@ -670,6 +671,8 @@ pub struct SaveTables {
     component_items: HashSet<String>,
     // The world publishes its bound tags once its active packs are loaded.
     component_item_tags: std::sync::RwLock<Option<Arc<HashSet<String>>>>,
+    // The world's own registry, with its packs and mods, once those are loaded.
+    saved_items: std::sync::RwLock<Option<Arc<horizon_client_core::registries::Registries>>>,
 }
 impl SaveTables {
     pub fn new(assets: &crate::assets::Assets) -> Self {
@@ -699,6 +702,7 @@ impl SaveTables {
             component_registry: None,
             component_items: HashSet::new(),
             component_item_tags: Default::default(),
+            saved_items: Default::default(),
             heightmaps: assets.properties.clone(),
             air: registry.default_state("minecraft:air").map_or(0, |s| s.0),
             poi: (0..registry.len())
@@ -721,6 +725,7 @@ impl SaveTables {
             component_registry: None,
             component_items: HashSet::new(),
             component_item_tags: Default::default(),
+            saved_items: Default::default(),
             heightmaps,
             air: 0,
             poi: Vec::new(),
@@ -739,6 +744,25 @@ impl SaveTables {
             .collect();
         self.component_registry = Some(registry);
         self
+    }
+    /// Publish the world's registry, with its packs and mods: the items read
+    /// from now on leave out what it cannot decode (`ItemStack.CODEC`,
+    /// `saved_items::drop_undecodable`). Until then, and when converting a
+    /// world without opening it, saved items stay as they are.
+    pub fn install_saved_item_registry(
+        &self,
+        registry: Arc<horizon_client_core::registries::Registries>,
+    ) {
+        *self
+            .saved_items
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
+    }
+    fn saved_item_registry(&self) -> Option<Arc<horizon_client_core::registries::Registries>> {
+        self.saved_items
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
     /// Publish the live tag table for chunk reads in this world.
     pub fn install_component_item_tags(&self, tags: &[String]) {
@@ -2531,7 +2555,20 @@ fn decode_after_sections(
                 }),
             }
         };
+        // Vanilla decodes a full chunk's block entities; a proto chunk's and a packed
+        // one's are saved again as they were.
+        let saved_items = tables
+            .and_then(SaveTables::saved_item_registry)
+            .filter(|_| {
+                text(tag.get("Status"))
+                    .is_none_or(|status| matches!(&*status, "minecraft:full" | "full"))
+            });
         for mut entry in entities.iter().cloned() {
+            if let Some(registry) = &saved_items
+                && !crate::entity_nbt::flag(&entry, "keepPacked")
+            {
+                drop_undecodable(&mut entry, registry);
+            }
             if crate::block_entity_nbt::id(&entry).is_some_and(|id| id.starts_with("minecraft:")) {
                 // Check registry ids here. Other codecs can require
                 // dynamic world data beyond the chunk reader's tables.
@@ -2849,6 +2886,7 @@ pub fn decode_proto(
         noise_biomes,
         retrogen,
         terrain_pending,
+        item_registry: tables.and_then(SaveTables::saved_item_registry),
     })
 }
 
@@ -5865,7 +5903,17 @@ impl SaveDir {
             drop(records);
             drop(state);
             drop(pending);
-            return Ok(together::with_edits(list.unwrap_or_default(), data, edits));
+            let mut list = list.unwrap_or_default();
+            if let Some(registry) = self
+                .tables
+                .get()
+                .and_then(|tables| tables.saved_item_registry())
+            {
+                for entity in &mut list {
+                    drop_undecodable(entity, &registry);
+                }
+            }
+            return Ok(together::with_edits(list, data, edits));
         }
     }
     /// Write `chunks` into their region files and wait until they are on disk. Returns how many
@@ -8701,6 +8749,25 @@ impl Level {
         self.root_vehicle = p
             .get("RootVehicle")
             .and_then(|r| uuid_from_tag(r.get("Attach")));
+    }
+    /// Leaves out of the player's saved items what vanilla's codecs would: the
+    /// world opening reads them before the world's registry is loaded.
+    pub fn drop_undecodable_items(
+        &mut self,
+        registry: &horizon_client_core::registries::Registries,
+    ) {
+        let Some(mut player) = self.player_extra.clone() else {
+            return;
+        };
+        if !drop_undecodable(&mut player, registry) {
+            return;
+        }
+        let mut read = self.clone();
+        read.read_player(&player);
+        // Only component patches change: the slots, ids and counts stand.
+        self.inventory_components = read.inventory_components;
+        self.ender_items = read.ender_items;
+        self.player_extra = Some(player);
     }
     /// The player compound: loaded data with current state written over it.
     /// `LivingEntity.addAdditionalSaveData` / `ServerPlayer.addAdditionalSaveData`:

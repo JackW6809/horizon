@@ -6999,6 +6999,8 @@ impl Game<'_> {
         self.border = self.load_border(dim);
         self.set_mode_id(level.mode());
         self.previous_mode = level.previous_game_mode.map(game_mode::mode_from_id);
+        let mut level = level;
+        level.drop_undecodable_items(&self.items().component_registry);
         let mut inventory = self.load_saved_inventory(&level);
         if self.creative && level.inventory.is_empty() && level.position.is_none() {
             for (i, name) in [
@@ -7032,6 +7034,7 @@ impl Game<'_> {
         self.save = self.with_profession_save_snapshot(save);
         if let Some(tables) = self.save.tables.get() {
             tables.install_component_item_tags(&self.ui.registries.item_tags);
+            tables.install_saved_item_registry(self.items().component_registry.clone());
         }
         // MinecraftServer.prepareLevels: the saved tickets come back.
         self.tickets = if self.options.execution_role.is_client() {

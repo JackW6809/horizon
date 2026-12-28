@@ -842,3 +842,99 @@ fn randomizable_container_distinguishes_chests_and_slotless_mod_entities() {
     )));
     assert!(!randomizable_container(&placeholder, "test:machine"));
 }
+
+/// A spawn egg whose saved entity type no registry holds, as a 1.10 world's upgrade leaves it.
+const OLD_EGG: &str = r#"{Slot:0b,id:"minecraft:bat_spawn_egg",count:3,components:{"minecraft:entity_data":{id:"Bat"}}}"#;
+const DECODED_EGG: &str = r#"{Slot:0b,id:"minecraft:bat_spawn_egg",count:3}"#;
+
+#[test]
+fn a_full_chunks_block_entity_items_are_decoded_against_the_worlds_registry() {
+    let (registry, biomes) = fixture();
+    let read = |input: &str| horizon_core::nbt::parse_snbt(input).unwrap().0;
+    let chest = registry.default_state("minecraft:chest").unwrap();
+    let mut chunk = Chunk::empty(0, 0);
+    chunk.set(1, 64, 2, chest.0);
+    let mut saved = encode(&chunk, &registry, &biomes);
+    let Tag::Compound(fields) = &mut saved.tag else {
+        panic!("saved chunk must be a compound");
+    };
+    fields.insert(
+        "block_entities".into(),
+        Tag::List(vec![read(&format!(
+            r#"{{id:"minecraft:chest",x:1,y:64,z:2,Items:[{OLD_EGG}]}}"#
+        ))]),
+    );
+    let tables = SaveTables::for_heightmaps(crate::assets::Properties::for_tests(&[]));
+    tables.install_saved_item_registry(Arc::default());
+    let items = |saved: &NamedTag| {
+        let loaded = decode_with(
+            saved,
+            &registry,
+            &biomes,
+            Some(&tables),
+            ColumnLayout::VANILLA,
+        )
+        .expect("load chunk");
+        loaded.saved.as_ref().unwrap().block_entity_sources[0]
+            .1
+            .get("Items")
+            .cloned()
+    };
+    let with_status = |status: &str| {
+        let mut saved = saved.clone();
+        let Tag::Compound(fields) = &mut saved.tag else {
+            unreachable!()
+        };
+        fields.insert("Status".into(), Tag::String(status.into()));
+        saved
+    };
+    assert_eq!(
+        items(&with_status("minecraft:full")),
+        Some(Tag::List(vec![read(DECODED_EGG)]))
+    );
+    // A proto chunk's block entities are saved again as they were.
+    assert_eq!(
+        items(&with_status("minecraft:noise")),
+        Some(Tag::List(vec![read(OLD_EGG)]))
+    );
+}
+
+#[test]
+fn saved_entity_items_are_decoded_against_the_worlds_registry() {
+    let read = |input: &str| horizon_core::nbt::parse_snbt(input).unwrap().0;
+    let world = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(world.path().into(), LevelShape::OVERWORLD);
+    let tables = SaveTables::for_heightmaps(crate::assets::Properties::for_tests(&[]));
+    tables.install_saved_item_registry(Arc::default());
+    let _ = save.tables.set(Arc::new(tables));
+    let stand = |item: &str| {
+        read(&format!(
+            r#"{{id:"minecraft:armor_stand",Pos:[1.0d,64.0d,1.0d],equipment:{{head:{item}}}}}"#
+        ))
+    };
+    save.save_entities_later(vec![((0, 0), vec![stand(OLD_EGG)])])
+        .unwrap();
+    let loaded = save.load_entities(0, 0);
+    assert_eq!(
+        loaded[0].get("equipment"),
+        stand(DECODED_EGG).get("equipment")
+    );
+}
+
+/// The world's opener is read before its registry is loaded.
+#[test]
+fn the_openers_saved_items_are_decoded_once_the_registry_is_loaded() {
+    let read = |input: &str| horizon_core::nbt::parse_snbt(input).unwrap().0;
+    let tag = read(&format!("{{Inventory:[{OLD_EGG}],EnderItems:[{OLD_EGG}]}}"));
+    let mut level = Level::default();
+    level.read_player(&tag);
+    level.player_extra = Some(tag);
+    level.drop_undecodable_items(&Default::default());
+    assert_eq!(
+        level.inventory,
+        [(0, "minecraft:bat_spawn_egg".to_owned(), 3, 0)]
+    );
+    assert!(level.inventory_components.is_empty());
+    let kept = level.ender_items[0].as_ref().expect("the egg");
+    assert_eq!((kept.count, &kept.extra), (3, &None));
+}
