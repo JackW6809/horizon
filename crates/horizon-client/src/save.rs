@@ -62,6 +62,7 @@ use horizon_core::{
     ticks::{SavedTick, TickPriority, TickTypeId},
 };
 use horizon_mod_runtime::attachments::{ATTACHMENTS_KEY, attachment_compound};
+use horizon_world::retrogen::BelowZeroRetrogen;
 use horizon_world::worldgen::blending::BlendingData;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -2688,7 +2689,8 @@ pub fn encode_proto(
 }
 /// A proto chunk generation can resume: `terrain` (written to by a
 /// neighbour's decoration) up to `spawn`. Earlier statuses hold nothing that
-/// generating the chunk again doesn't reproduce.
+/// generating the chunk again doesn't reproduce, but for a chunk from before the world reached
+/// below y 0: the upgrade leaves it its blocks under an earlier status, with a `retrogen`.
 pub fn decode_proto(
     root: &NamedTag,
     registry: &BlockRegistry,
@@ -2697,11 +2699,47 @@ pub fn decode_proto(
     layout: ColumnLayout,
 ) -> Option<SavedProto> {
     let status = ChunkStatus::parse(&chunk_status(&root.tag)?).ok()?;
-    if !(ChunkStatus::Terrain..ChunkStatus::Full).contains(&status) {
+    let retrogen = root
+        .tag
+        .get("retrogen")
+        .filter(|_| biome_upgrade(&root.tag).is_none())
+        .map(BelowZeroRetrogen::from_nbt);
+    let resumable = (ChunkStatus::Terrain..ChunkStatus::Full).contains(&status);
+    let holds_blocks = match &retrogen {
+        Some(Ok(data)) => data.target_status() >= ChunkStatus::Terrain,
+        Some(Err(_)) => true,
+        None => false,
+    };
+    if status >= ChunkStatus::Full || !(resumable || holds_blocks) {
         return None;
     }
     let mut column = decode_column(root, registry, biomes, tables, layout)?;
     column.block_entities.clear();
+    let retrogen = match retrogen {
+        Some(Ok(data)) => Some(data),
+        // Unreadable upgrade data over saved blocks: upgrade them rather than lose them.
+        Some(Err(error)) if !resumable => {
+            let air = registry.default_state("minecraft:air")?.0;
+            if !column
+                .sections
+                .iter()
+                .any(|s| s.blocks.maybe_has(|state| state != air))
+            {
+                return None;
+            }
+            log::warn!(
+                "Horizon: chunk {} {} keeps its blocks despite unreadable retrogen: {error}",
+                column.x,
+                column.z
+            );
+            BelowZeroRetrogen::new(ChunkStatus::Spawn, Vec::new()).ok()
+        }
+        _ => None,
+    };
+    let terrain_pending = status < ChunkStatus::Terrain
+        && retrogen
+            .as_ref()
+            .is_some_and(|data| data.reruns(ChunkStatus::Terrain));
     let noise_biomes = root.tag.get("sections").and_then(|tag| {
         let Tag::List(sections) = tag else {
             return None;
@@ -2750,15 +2788,17 @@ pub fn decode_proto(
     };
     Some(SavedProto {
         column,
-        decorated: status >= ChunkStatus::Features,
+        // `RetroGen.getNextStatus` passes over the statuses it does not list: an old chunk
+        // that already had its features does not get them twice.
+        decorated: status >= ChunkStatus::Features
+            || retrogen.as_ref().is_some_and(|data| {
+                data.target_status() >= ChunkStatus::Features && !data.reruns(ChunkStatus::Features)
+            }),
         block_entities: list("block_entities"),
         entities: list("entities"),
         noise_biomes,
-        retrogen: root
-            .tag
-            .get("retrogen")
-            .filter(|_| biome_upgrade(&root.tag).is_none())
-            .and_then(|tag| horizon_world::retrogen::BelowZeroRetrogen::from_nbt(tag).ok()),
+        retrogen,
+        terrain_pending,
     })
 }
 

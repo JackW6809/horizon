@@ -45,6 +45,7 @@ use super::{
 use crate::{
     heightmap::{HeightmapState, HeightmapType},
     registry::{BlockRegistry, BlockStateId},
+    retrogen::BelowZeroRetrogen,
 };
 use horizon_core::chunk_alias::LevelAlias;
 use horizon_core::{
@@ -885,6 +886,45 @@ impl SurfaceBiomeRegion {
     }
 }
 
+/// What [`GeneratorWorker::upgrade_proto`] keeps of the old chunk while it generates.
+pub(super) struct Upgrade {
+    retrogen: BelowZeroRetrogen,
+    saved_biomes: Vec<[Option<BiomeId>; 64]>,
+}
+impl Upgrade {
+    /// `ProtoChunk.fillNoiseBiomesFromNoise` of an upgrading chunk: only y -64..-1 is sampled,
+    /// where a biome that is not one of the new cave biomes gives way to the old one at y 0.
+    fn biomes(
+        &self,
+        generated: &BiomeChunk<BiomeId>,
+        level_min_y: i32,
+        names: &[Arc<str>],
+    ) -> Result<BiomeChunk<BiomeId>, String> {
+        let mut out = generated.clone();
+        for (index, saved) in self.saved_biomes.iter().enumerate() {
+            let Some(mut values) = out.section(index).copied() else {
+                break;
+            };
+            for (value, saved) in values.iter_mut().zip(saved) {
+                *value = saved.unwrap_or(*value);
+            }
+            out.set_section(index, values);
+        }
+        let min_y = level_min_y.max(-64);
+        if min_y < 0 {
+            out.fill_with_retrogen(
+                min_y,
+                -1,
+                true,
+                |quart| Ok::<_, String>(*generated.noise_biome(quart)),
+                |id| names.get(id.0 as usize).map(AsRef::as_ref),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        }
+        Ok(out)
+    }
+}
+
 /// `NoiseGeneratorSettings`' `default_block` and `default_fluid`: a block state
 /// in 26.3's form, the id alone or `{"id", "properties"}`.
 fn state(
@@ -1360,6 +1400,27 @@ where
         worker.terrain_context = context;
         result
     }
+    /// The block biomes of an upgrading center chunk from the noise biomes the 3x3 holds. Its
+    /// old neighbours have their saved ones, which the generator did not know when it baked them.
+    fn bake_beside_neighbours(&self, region: &mut [ProtoChunk; 9]) -> Result<(), GeneratorError> {
+        let pos = region[4].position();
+        let around = region.each_ref().map(|chunk| chunk.biomes.clone());
+        let biomes = SurfaceBiomeRegion::new(pos, around, self.zoom).map_err(stage("biomes"))?;
+        let baked = bake_biome_columns(
+            pos,
+            self.settings.level_min_y,
+            self.settings.level_height,
+            obfuscate_seed(self.seed),
+            |[x, z], bottom, count, out| match biomes.chunk(ChunkPos::new(x >> 2, z >> 2)) {
+                Some(chunk) => chunk.extend_column([x, z], bottom, count, out),
+                None => out.extend((0..count).map(|_| BiomeId(0))),
+            },
+        )
+        .map_err(stage("biomes"))?;
+        region[4].baked_biomes = Arc::new(baked);
+        region[4].biomes_replaced = false;
+        Ok(())
+    }
     /// With the native End source there are no badlands/iceberg extensions.
     /// Disabled aquifers with air as their default fluid can only add lava or
     /// air to the default solid, so this constant rule would rewrite each solid
@@ -1410,8 +1471,15 @@ where
     ) -> Result<ProtoChunk, GeneratorError> {
         // Taken before anything can panic: the worker outlives a failed job.
         let unfilled = std::mem::take(&mut worker.unfilled);
+        let upgrade = worker.upgrade.take();
         let data = &self.data;
-        let (min, height) = (self.settings.noise_min_y, self.settings.noise_height);
+        let (mut min, mut height) = (self.settings.noise_min_y, self.settings.noise_height);
+        if upgrade.is_some() {
+            // `NoiseSettings.clampToHeightAccessor`.
+            let top = min.saturating_add(height).min(0);
+            min = min.max(-64);
+            height = (top - min).max(0);
+        }
         let mut clock = std::time::Instant::now();
         // The biome ids present, as a bitset: ascending like a sorted set. The
         // registry's ordinary ids fit in the stack array; retain a spill only
@@ -1428,10 +1496,20 @@ where
         }
         let mut neighbors_opt: [Option<Arc<BiomeChunk<BiomeId>>>; 9] = Default::default();
         for (i, slot) in ready.iter_mut().enumerate() {
-            let chunk = match slot.take() {
+            let mut chunk = match slot.take() {
                 Some(chunk) => chunk,
                 None => self.biome_chunk(worker, around(i as i32))?,
             };
+            if i == 4
+                && let Some(upgrade) = &upgrade
+            {
+                // This chunk's own copy: the shared cache keeps the generator's.
+                chunk = Arc::new(
+                    upgrade
+                        .biomes(&chunk, self.settings.level_min_y, &data.biome_names)
+                        .map_err(stage("biomes"))?,
+                );
+            }
             let mut last = None;
             for &id in chunk.distinct_sections().iter().flatten() {
                 if last == Some(id) {
@@ -1482,6 +1560,8 @@ where
             data.states.clone(),
         )
         .map_err(stage("noise"))?;
+        let upgrading = upgrade.is_some();
+        chunk.set_below_zero_retrogen(upgrade.map(|upgrade| upgrade.retrogen));
         chunk.update_retro_gen_status(PreLightChunkStage::Biomes.status());
         chunk.set_generation_stage(PreLightChunkStage::Biomes);
         let (references, own_starts, across) = match &self.structures {
@@ -1586,7 +1666,8 @@ where
             .as_ref()
             .and_then(|s| s.beardifier(&references, &across, pos));
         // World fields belong to this chunk, and a mod's density function may answer anything.
-        let shares_surfaces = beard.is_none()
+        let shares_surfaces = !upgrading
+            && beard.is_none()
             && blender.is_empty()
             && super::mod_density_functions::mod_density_function_types().is_empty();
         if beard.is_some() || !blender.is_empty() {
@@ -1653,6 +1734,12 @@ where
         context.set_lattice(lattice);
         let mut block_entities = Vec::new();
         let generation = self.generation();
+        // Carvers reach the top of an upgrade's height, which bounds them.
+        let carving = if upgrading {
+            WorldGenerationContext::new(min, height, self.settings.sea_level)
+        } else {
+            generation
+        };
         // The surface rule, compiled by this worker's first chunk.
         let mut shared = worker
             .surface_rule
@@ -1673,7 +1760,7 @@ where
             // fill, surface and carving. A mod's own terrain (and the End
             // identity shortcut) keeps the separate stages below.
             worker.timings.noise += lap(&mut clock);
-            let mask = carving_mask(pos, generation, false, |origin| {
+            let mask = carving_mask(pos, carving, upgrading, |origin| {
                 self.carver_paths(worker, origin)
             })
             .map_err(stage("carvers"))?;
@@ -1776,7 +1863,7 @@ where
             }
             worker.timings.surface += lap(&mut clock);
             let carves = stages.is_none_or(|stages| stages.carvers);
-            let mask = carving_mask(pos, generation, false, |origin| {
+            let mask = carving_mask(pos, carving, upgrading, |origin| {
                 if !carves {
                     return Ok(None);
                 }
@@ -2563,6 +2650,8 @@ pub struct StageTimings {
 pub(super) struct WorkerState {
     /// Set for [`GeneratorWorker::resume_proto`].
     unfilled: bool,
+    /// Set for [`GeneratorWorker::upgrade_proto`].
+    upgrade: Option<Upgrade>,
     pub(super) temperatures: Vec<BiomeTemperature>,
     terrain_context: SamplerContext,
     biome_context: SamplerContext,
@@ -2787,6 +2876,9 @@ where
             Some(false) => &None,
             None => &self.decoration,
         };
+        if region[4].terrain.is_upgrading() {
+            self.bake_beside_neighbours(region)?;
+        }
         match decoration {
             Some(decoration) => {
                 let mut random = self.region_random_at(region[4].position());
@@ -4186,6 +4278,7 @@ impl OverworldGenerator {
             pipeline: self.pipeline.clone(),
             state: WorkerState {
                 unfilled: false,
+                upgrade: None,
                 temperatures: data
                     .temperatures
                     .iter()
@@ -4247,6 +4340,22 @@ impl GeneratorWorker {
     /// structure starts and references, with the terrain left air.
     pub fn resume_proto(&mut self, pos: ChunkPos) -> Result<ProtoChunk, GeneratorError> {
         self.state.unfilled = true;
+        self.generate_proto(pos)
+    }
+    /// [`Self::generate_proto`] for a chunk saved before the world reached below y 0: terrain
+    /// and carvers only there (`RetroGen.UPGRADE_HEIGHT_ACCESSOR`), and above it the saved noise
+    /// biomes (`RetroGen.getBiomeResolver`; `None` where the record has none this level knows).
+    /// The caller lays the saved blocks over it, then changes the old bedrock.
+    pub fn upgrade_proto(
+        &mut self,
+        pos: ChunkPos,
+        retrogen: BelowZeroRetrogen,
+        saved_biomes: Vec<[Option<BiomeId>; 64]>,
+    ) -> Result<ProtoChunk, GeneratorError> {
+        self.state.upgrade = Some(Upgrade {
+            retrogen,
+            saved_biomes,
+        });
         self.generate_proto(pos)
     }
     /// Noise/aquifer surface and its material rule, without chunks, structures or features.

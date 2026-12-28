@@ -1,1 +1,4 @@
 horizon-client-lib vanillagen::resume_tests::a_resumed_proto_chunk_is_the_regenerated_one lib daily resources
+horizon-client-lib vanillagen::resume_tests::an_old_chunk_keeps_its_blocks_and_gains_the_ground_below lib daily resources
+horizon-client-lib vanillagen::resume_tests::an_upgraded_chunk_is_saved_when_it_finishes_out_of_range_or_unloads lib daily resources
+horizon-client-lib vanillagen::resume_tests::a_restored_upgrade_keeps_its_structures_and_ends_at_its_target lib daily resources

@@ -24,7 +24,7 @@ use super::{
     },
     placement::{FeaturePlacer, LayerBlock, PlacementContext, PlacementQueryError},
     terrain::PreLightChunkStage,
-    write_zone::GenerationWriteZone,
+    write_zone::{GenerationWriteZone, UpgradeWriteHeight},
 };
 use super::{
     generator_blocks::BlockBehavior,
@@ -493,6 +493,14 @@ impl Decoration {
             })
             .map_err(|e| resource(e.to_string()))?;
         let structures_only = worker.structures_only;
+        // `WorldGenRegion.ensureCanWrite` around an upgrading chunk.
+        let upgrade_height = terrain
+            .chunk(center.x, center.z)
+            .map_err(|e| resource(e.to_string()))?;
+        let upgrade_height = upgrade_height.is_upgrading().then(|| {
+            let (min_y, height) = upgrade_height.height_for_generation();
+            UpgradeWriteHeight::new(min_y, height)
+        });
         let references = region[4].structure_starts.clone();
         let mut block_entities = Vec::new();
         for chunk in region.iter_mut() {
@@ -529,13 +537,15 @@ impl Decoration {
             floor_bounds: [None; 9],
             shape_capture: std::cell::RefCell::new(Vec::new()),
             full,
+            upgrade_height,
         };
         let mut stats = DecorateStats::default();
         let blocks = self.blocks;
         // ChunkGenerator.getWritableArea: the chunk's minimum Y + 1 to its maximum Y.
+        let (low, tall) = upgrade_height.map_or((min_y, height), |_| (-64, 64));
         let chunk_box = BoundingBox::new(
-            [center.x * 16, min_y + 1, center.z * 16],
-            [center.x * 16 + 15, min_y + height - 1, center.z * 16 + 15],
+            [center.x * 16, low + 1, center.z * 16],
+            [center.x * 16 + 15, low + tall - 1, center.z * 16 + 15],
         );
         let mut structure_errors = 0;
         let result = self.plan.decorate_salted(
@@ -787,6 +797,8 @@ struct World<'a> {
     floor_bounds: [Option<i32>; 9],
     /// Reusable capture storage for shape updates in this decoration region.
     shape_capture: std::cell::RefCell<Vec<crate::level::ticks::CapturedTick>>,
+    /// The only heights written while the center chunk is upgrading.
+    upgrade_height: Option<UpgradeWriteHeight>,
 }
 /// Read-only `LevelAccess` view of the decoration region for
 /// `BlockState.updateShape` (writes go through `World::set_block`).
@@ -1010,6 +1022,10 @@ impl World<'_> {
     fn is_full_chunk(&self, [x, _, z]: [i32; 3]) -> bool {
         self.full.iter().any(|p| p.x == x >> 4 && p.z == z >> 4)
     }
+    /// Whether an upgrading center chunk lets height `y` be written.
+    fn upgrade_allows(&self, y: i32) -> bool {
+        self.upgrade_height.is_none_or(|height| height.contains(y))
+    }
 }
 impl FeatureWorld for World<'_> {
     type Error = RegionError;
@@ -1035,6 +1051,7 @@ impl FeatureWorld for World<'_> {
         if !self
             .zone
             .contains_block(BlockPos::new(position[0], position[1], position[2]))
+            || !self.upgrade_allows(position[1])
         {
             return Ok(false);
         }
@@ -1435,6 +1452,10 @@ impl PlacementContext for World<'_> {
         position: [i32; 3],
         nbt: horizon_core::nbt::Compound,
     ) -> Result<(), PlacementQueryError> {
+        // A refused block write keeps the old chunk's block entity too.
+        if !self.upgrade_allows(position[1]) {
+            return Ok(());
+        }
         self.block_entities.retain(|(p, _)| *p != position);
         self.block_entities.push((position, nbt));
         Ok(())
@@ -1535,9 +1556,10 @@ impl PlacementContext for World<'_> {
         Ok(())
     }
     fn ensure_can_write(&mut self, position: [i32; 3]) -> Result<bool, PlacementQueryError> {
-        Ok(self
-            .zone
-            .contains_block(BlockPos::new(position[0], position[1], position[2])))
+        Ok(self.upgrade_allows(position[1])
+            && self
+                .zone
+                .contains_block(BlockPos::new(position[0], position[1], position[2])))
     }
     /// ProtoChunk.setBlockState: the section and the stage's heightmaps
     /// (nothing on a full chunk: ImposterProtoChunk(chunk, false)).
@@ -1593,6 +1615,10 @@ impl PlacementContext for World<'_> {
         rows: &[[u32; 32]],
         choose: &mut dyn FnMut(BlockStateId) -> Option<BlockStateId>,
     ) -> Result<Option<bool>, PlacementQueryError> {
+        // These rows are not asked per block: none while heights are limited.
+        if self.upgrade_height.is_some() {
+            return Ok(None);
+        }
         let zone = self.zone;
         (self.region)
             .replace_rows(low, rows, |chunk| zone.contains_chunk(chunk), choose)

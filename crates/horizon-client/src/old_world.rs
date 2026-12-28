@@ -72,15 +72,21 @@ impl SavedOldWorld {
         let index = ((x & 31) + (z & 31) * 32) as usize;
         bits[index / 64] & (1 << (index % 64)) != 0
     }
-    /// The saved chunk, decoded, if it is old and complete.
-    fn old_chunk(&self, x: i32, z: i32) -> Option<Chunk> {
+    /// The saved chunk, decoded, if it is old: complete, or with `proto`, one still to be
+    /// upgraded, such as a chunk from before 1.18, which the datafixer leaves `empty` with its
+    /// blocks under a `retrogen`. Vanilla blends beside, and limits carving around, either.
+    fn old_chunk(&self, x: i32, z: i32, proto: bool) -> Option<Chunk> {
         if !self.is_old(x, z) {
             return None;
         }
         self.save
             .tables
             .get_or_init(|| Arc::new(crate::save::SaveTables::new(&self.assets)));
-        self.save.load(x, z, self.assets.registry, &self.biomes)
+        let registry = self.assets.registry;
+        self.save.load(x, z, registry, &self.biomes).or_else(|| {
+            let load = || self.save.load_proto(x, z, registry, &self.biomes);
+            proto.then(load).flatten().map(|proto| proto.column)
+        })
     }
     fn client_to_generator_biome(&self, id: u16) -> BiomeId {
         let name = &self.biomes.get(id).name;
@@ -205,7 +211,7 @@ impl OldWorld for SavedOldWorld {
         }
         let made = (|| {
             let packed = self.packed(x, z)?;
-            let chunk = self.old_chunk(x, z)?;
+            let chunk = self.old_chunk(x, z, true)?;
             let mut sides = Sides::default();
             for side in Direction8::ALL {
                 let (dx, dz) = side.step();
@@ -231,7 +237,8 @@ impl OldWorld for SavedOldWorld {
             return found.clone();
         }
         let made = (|| {
-            let chunk = self.old_chunk(x, z)?;
+            // A chunk still to be upgraded runs the biome step again.
+            let chunk = self.old_chunk(x, z, false)?;
             let (min, height) = (chunk.min_y(), chunk.sections.len() as i32 * 16);
             let mut biomes = BiomeChunk::new(ChunkPos::new(x, z), min, height, BiomeId(0)).ok()?;
             biomes

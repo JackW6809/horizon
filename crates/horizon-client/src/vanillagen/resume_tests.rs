@@ -2,7 +2,22 @@
 //! overwrites it: the same chunks, saved, decorated and finished.
 use super::*;
 use crate::save::{Persistent, SaveDir, SaveTables, WorldGen, encode_with};
+use crate::{
+    light::LightTables,
+    mesher::MeshTables,
+    streaming::{Streaming, WorkerContext},
+    world::World,
+};
+use horizon_core::nbt::Limits;
 use horizon_core::nbt::{NamedTag, Tag};
+use horizon_world::{
+    compression::Compression,
+    region::{ChunkRecord, RegionFile},
+};
+use std::{
+    sync::{Mutex, mpsc},
+    time::{Duration, Instant},
+};
 
 fn region_of(grid: &mut [Option<Proto>], side: usize, x: usize, z: usize) -> [Proto; 9] {
     std::array::from_fn(|i| {
@@ -26,15 +41,17 @@ fn decorate(
     }
 }
 
-#[test]
-#[ignore = "daily"]
-fn a_resumed_proto_chunk_is_the_regenerated_one() {
+struct Resources {
+    root: std::path::PathBuf,
+    assets: Arc<crate::assets::Assets>,
+    biomes: Arc<Biomes>,
+    item_data: Arc<horizon_world::item_defaults::ItemData>,
+}
+
+fn resources() -> Resources {
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources"),
     );
-    // Chunks along each side of a level's square: larger for a wider comparison.
-    let side: usize =
-        std::env::var("HORIZON_RESUME_SIDE").map_or(5, |v| v.parse().expect("a side"));
     let assets = Arc::new(crate::assets::Assets::load(&root).expect("assets"));
     let biomes = Arc::new(
         Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
@@ -47,6 +64,26 @@ fn a_resumed_proto_chunk_is_the_regenerated_one() {
         horizon_world::native_load_context::DataLoadOrigin::ServerDataLoad,
     )
     .expect("item data");
+    Resources {
+        root,
+        assets,
+        biomes,
+        item_data,
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_resumed_proto_chunk_is_the_regenerated_one() {
+    let Resources {
+        root,
+        assets,
+        biomes,
+        item_data,
+    } = resources();
+    // Chunks along each side of a level's square: larger for a wider comparison.
+    let side: usize =
+        std::env::var("HORIZON_RESUME_SIDE").map_or(5, |v| v.parse().expect("a side"));
     let tables = Arc::new(SaveTables::new(&assets));
     let (mut seen, mut changed_on_disk) = (std::collections::BTreeSet::new(), 0);
     for (dimension, shape, origin) in [
@@ -179,6 +216,461 @@ fn a_resumed_proto_chunk_is_the_regenerated_one() {
     ] {
         assert!(seen.contains(name), "no {name} in the compared chunks");
     }
+}
+
+/// A chunk from before 1.18 as the datafixer leaves it: `empty`, with its blocks and a retrogen.
+fn old_record(
+    registry: &BlockRegistry,
+    biomes: &Biomes,
+    shape: crate::chunk::LevelShape,
+) -> NamedTag {
+    let state = |name: &str| registry.default_state(name).expect(name).0;
+    let mut column = Chunk::empty(0, 0);
+    for x in 0..16 {
+        for z in 0..16 {
+            column.set(x, 0, z, state("minecraft:bedrock"));
+            for y in 1..48 {
+                column.set(x, y, z, state("minecraft:stone"));
+            }
+        }
+    }
+    // A dug-out room, a block no generation would put there, and a chest.
+    for x in 4..8 {
+        for y in 8..11 {
+            for z in 4..8 {
+                column.set(x, y, z, state("minecraft:air"));
+            }
+        }
+    }
+    column.set(2, 40, 2, state("minecraft:diamond_block"));
+    column.set(3, 40, 3, state("minecraft:chest"));
+    let mut record = encode_with(&column, registry, biomes, None, shape);
+    let Tag::Compound(root) = &mut record.tag else {
+        panic!("a compound");
+    };
+    let string = |s: &str| Tag::String(s.into());
+    let int = |v: i32| Tag::Int(v);
+    let statuses = [
+        "structure_starts",
+        "structure_references",
+        "noise_biomes",
+        "biomes",
+        "terrain",
+        "features",
+        "initialize_light",
+        "light",
+        "spawn",
+    ];
+    for (key, value) in [
+        ("status", string("minecraft:empty")),
+        (
+            "retrogen",
+            Tag::compound([
+                ("target_status", string("minecraft:spawn")),
+                (
+                    "statuses_to_rerun",
+                    Tag::List(
+                        statuses
+                            .iter()
+                            .map(|s| string(&format!("minecraft:{s}")))
+                            .collect(),
+                    ),
+                ),
+                ("has_below_zero_retrogen", Tag::Byte(1)),
+                // Column x 0, z 0 had no bedrock floor.
+                ("missing_bedrock", Tag::LongArray(vec![1])),
+            ]),
+        ),
+        (
+            "blending_data",
+            Tag::compound([("min_section", int(0)), ("max_section", int(16))]),
+        ),
+        (
+            "block_entities",
+            Tag::List(vec![Tag::compound([
+                ("id", string("minecraft:chest")),
+                ("x", int(3)),
+                ("y", int(40)),
+                ("z", int(3)),
+                (
+                    "Items",
+                    Tag::List(vec![Tag::compound([
+                        ("Slot", Tag::Byte(0)),
+                        ("id", string("minecraft:emerald")),
+                        ("count", int(7)),
+                    ])]),
+                ),
+            ])]),
+        ),
+        (
+            "entities",
+            Tag::List(vec![Tag::compound([
+                ("id", string("minecraft:armor_stand")),
+                (
+                    "Pos",
+                    Tag::List(
+                        [5.5_f64, 8.0, 5.5]
+                            .into_iter()
+                            .map(|v| Tag::Double(v.to_bits()))
+                            .collect(),
+                    ),
+                ),
+            ])]),
+        ),
+    ] {
+        root.insert(key.into(), value);
+    }
+    record
+}
+
+#[test]
+#[ignore = "daily"]
+fn an_old_chunk_keeps_its_blocks_and_gains_the_ground_below() {
+    let Resources {
+        root,
+        assets,
+        biomes,
+        item_data,
+    } = resources();
+    let shape = crate::chunk::LevelShape::OVERWORLD;
+    let terrain = Arc::new(
+        VanillaTerrain::for_world_with_settings(
+            TerrainResources {
+                data: None,
+                dir: &root.join("worldgen"),
+                registry: assets.registry,
+                biomes: &biomes,
+                item_data: &item_data,
+            },
+            &WorldgenOverrides::default(),
+            12345,
+            WorldGen::preset_from_settings(None),
+            "minecraft:overworld",
+            true,
+            None,
+            None,
+        )
+        .expect("terrain"),
+    );
+    let folder = tempfile::tempdir().expect("folder");
+    let save = Arc::new(SaveDir::new(folder.path().into(), shape));
+    let _ = save.tables.set(Arc::new(SaveTables::new(&assets)));
+    std::fs::create_dir_all(folder.path().join("region")).expect("folder");
+    let record = old_record(assets.registry, &biomes, shape);
+    let mut region =
+        RegionFile::open_writable(folder.path().join("region/r.0.0.mca"), true).expect("region");
+    region
+        .write(
+            ChunkPos::new(0, 0),
+            &ChunkRecord::from_nbt(&record, Compression::Zlib, 0, Limits::saved()).expect("record"),
+        )
+        .expect("write");
+    drop(region);
+    let generator = Persistent {
+        inner: terrain,
+        save: save.clone(),
+        registry: assets.clone(),
+        biomes: biomes.clone(),
+    };
+    let mut worker = generator.worker();
+    let mut around: [Proto; 9] =
+        std::array::from_fn(|i| generator.proto(&mut worker, i as i32 % 3 - 1, i as i32 / 3 - 1));
+    generator.decorate(&mut worker, &mut around);
+    let [_, _, _, _, center, ..] = around;
+    let chunk = generator.finish(center);
+    assert!(chunk.fresh, "it has to be saved");
+    assert!(
+        chunk.no_original_mobs,
+        "no original mobs on an upgrading chunk"
+    );
+    generator.save_finished(chunk);
+
+    let saved = save.read_record("region", 0, 0).expect("record").tag;
+    assert_eq!(
+        saved.get("status"),
+        Some(&Tag::String("minecraft:full".into()))
+    );
+    assert_eq!(saved.get("retrogen"), None);
+    assert!(saved.get("blending_data").is_some());
+    let chunk = save
+        .load(0, 0, assets.registry, &biomes)
+        .expect("full chunk");
+    let name = |x, y, z| {
+        let id = chunk.block(x, y, z);
+        assets.registry.state(id).expect("state").name.to_string()
+    };
+    for x in 4..8 {
+        for y in 8..11 {
+            for z in 4..8 {
+                assert_eq!(name(x, y, z), "minecraft:air", "the room at {x} {y} {z}");
+            }
+        }
+    }
+    assert_eq!(name(2, 40, 2), "minecraft:diamond_block");
+    assert_eq!(name(3, 40, 3), "minecraft:chest");
+    assert_eq!(name(8, 47, 8), "minecraft:stone");
+    assert_eq!(name(8, 0, 8), "minecraft:deepslate", "the old bedrock");
+    assert_eq!(name(8, -64, 8), "minecraft:bedrock", "the new floor");
+    assert!(
+        (-63..0).all(|y| name(0, y, 0) == "minecraft:air"),
+        "the hole"
+    );
+    let ground = (-63..0)
+        .filter(|&y| name(8, y, 8) != "minecraft:air")
+        .count();
+    assert!(ground > 32, "ground below y 0: {ground}");
+    let chest = saved.get("block_entities").expect("block entities");
+    assert!(
+        format!("{chest:?}").contains(&format!("{:?}", Tag::String("minecraft:emerald".into())))
+    );
+    let entities = save.try_load_entities(0, 0).expect("entities");
+    assert_eq!(entities.len(), 1, "{entities:?}");
+}
+
+/// An overworld generator over a save holding `record` as chunk 0, 0.
+fn saved_world(
+    record: &NamedTag,
+    resources: &Resources,
+) -> (tempfile::TempDir, Arc<SaveDir>, Persistent<VanillaTerrain>) {
+    let Resources {
+        root,
+        assets,
+        biomes,
+        item_data,
+    } = resources;
+    let shape = crate::chunk::LevelShape::OVERWORLD;
+    let terrain = VanillaTerrain::for_world_with_settings(
+        TerrainResources {
+            data: None,
+            dir: &root.join("worldgen"),
+            registry: assets.registry,
+            biomes,
+            item_data,
+        },
+        &WorldgenOverrides::default(),
+        12345,
+        WorldGen::preset_from_settings(None),
+        "minecraft:overworld",
+        true,
+        None,
+        None,
+    )
+    .expect("terrain");
+    let folder = tempfile::tempdir().expect("folder");
+    let save = Arc::new(SaveDir::new(folder.path().into(), shape));
+    let _ = save.tables.set(Arc::new(SaveTables::new(assets)));
+    std::fs::create_dir_all(folder.path().join("region")).expect("folder");
+    let mut region =
+        RegionFile::open_writable(folder.path().join("region/r.0.0.mca"), true).expect("region");
+    region
+        .write(
+            ChunkPos::new(0, 0),
+            &ChunkRecord::from_nbt(record, Compression::Zlib, 0, Limits::saved()).expect("record"),
+        )
+        .expect("write");
+    drop(region);
+    let generator = Persistent {
+        inner: Arc::new(terrain),
+        save: save.clone(),
+        registry: assets.clone(),
+        biomes: biomes.clone(),
+    };
+    (folder, save, generator)
+}
+
+fn worker_context(resources: &Resources) -> Arc<WorkerContext> {
+    let Resources {
+        root,
+        assets,
+        biomes,
+        ..
+    } = resources;
+    let render = Arc::new(
+        assets
+            .reload(&horizon_assets::resource_source::ResourceRoot::directory(
+                root.clone(),
+            ))
+            .expect("render assets"),
+    );
+    let facts = crate::blocks::BlockFacts::load(root, assets.registry).expect("facts");
+    let visibility = crate::models::load_visibility(root, assets.registry).expect("visibility");
+    Arc::new(WorkerContext {
+        tables: Arc::new(
+            MeshTables::new(assets, &render, &facts, visibility, None).expect("mesh tables"),
+        ),
+        light: Arc::new(LightTables::load(root, assets.registry, &facts).expect("light")),
+        biomes: biomes.clone(),
+        assets: assets.clone(),
+        render: render.clone(),
+        hidden_states: Arc::from([]),
+        part_tables: Default::default(),
+    })
+}
+
+/// Streams around chunk 0, 0 until it is installed: its armour stands as the game gets them.
+fn stream_in<G: ChunkGenerator>(
+    generator: Arc<G>,
+    context: Arc<WorkerContext>,
+) -> (World, Vec<Tag>) {
+    let mut streaming = Streaming::new(generator, context, 4);
+    streaming.radius = 1;
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !world.chunks.contains_key(&(0, 0)) {
+        assert!(Instant::now() < deadline, "chunk 0, 0 never loaded");
+        streaming.update(&mut world);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let stands = std::mem::take(&mut world.loaded_entities)
+        .into_iter()
+        .filter(|(key, _)| *key == (0, 0))
+        .flat_map(|(_, entities)| entities)
+        .map(|entity| entity.into_parts().0)
+        .filter(|tag| tag.get("id") == Some(&Tag::String("minecraft:armor_stand".into())))
+        .collect();
+    (world, stands)
+}
+
+/// Holds chunk 0, 0 in its finishing job until the test lets it go.
+struct Held {
+    chunk: Chunk,
+    entered: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+    saved: Mutex<Vec<(i32, i32)>>,
+}
+impl ChunkGenerator for Held {
+    type Worker = ();
+    fn worker(&self) {}
+    fn proto(&self, _: &mut (), x: i32, z: i32) -> Proto {
+        Box::new((x, z))
+    }
+    fn finish(&self, proto: Proto) -> Chunk {
+        let (x, z) = *proto.downcast_ref::<(i32, i32)>().expect("position");
+        if (x, z) != (0, 0) {
+            return Chunk::empty(x, z);
+        }
+        self.entered.lock().unwrap().send(()).expect("test waits");
+        let _ = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(60));
+        self.chunk.clone()
+    }
+    fn save_finished(&self, chunk: Chunk) {
+        self.saved.lock().unwrap().push((chunk.x, chunk.z));
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn an_upgraded_chunk_is_saved_when_it_finishes_out_of_range_or_unloads() {
+    let resources = resources();
+    let context = worker_context(&resources);
+    let record = old_record(
+        resources.assets.registry,
+        &resources.biomes,
+        crate::chunk::LevelShape::OVERWORLD,
+    );
+
+    // Installed, then unloaded before any save: the game writes a dirty chunk and, dirty or
+    // not, the entities it held.
+    let (_folder, save, generator) = saved_world(&record, &resources);
+    let generator = Arc::new(generator);
+    let (world, stands) = stream_in(generator.clone(), context.clone());
+    assert_eq!(stands.len(), 1);
+    if world.modified.contains(&(0, 0)) {
+        let mut chunk = (**world.chunks.get(&(0, 0)).expect("loaded")).clone();
+        chunk.entities = stands;
+        generator.save_finished(chunk);
+    } else {
+        save.save_entities(vec![((0, 0), stands)])
+            .expect("entities");
+    }
+    let (_, stands) = stream_in(generator.clone(), context.clone());
+    assert_eq!(stands.len(), 1, "reloading duplicated the armour stand");
+
+    // The player leaves while it is being finished.
+    let mut worker = generator.worker();
+    let (_folder, _, fresh) = saved_world(&record, &resources);
+    let mut around: [Proto; 9] =
+        std::array::from_fn(|i| fresh.proto(&mut worker, i as i32 % 3 - 1, i as i32 / 3 - 1));
+    fresh.decorate(&mut worker, &mut around);
+    let [_, _, _, _, center, ..] = around;
+    let (entered, finishing) = mpsc::channel();
+    let (let_go, release) = mpsc::channel();
+    let held = Arc::new(Held {
+        chunk: fresh.finish(center),
+        entered: Mutex::new(entered),
+        release: Mutex::new(release),
+        saved: Default::default(),
+    });
+    let mut streaming = Streaming::new(held.clone(), context, 4);
+    streaming.radius = 1;
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while finishing.try_recv().is_err() {
+        assert!(Instant::now() < deadline, "chunk 0, 0 never finished");
+        streaming.update(&mut world);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    streaming.center = (1000, 1000);
+    streaming.update(&mut world);
+    let_go.send(()).expect("worker waits");
+    while !held.saved.lock().unwrap().contains(&(0, 0)) {
+        assert!(Instant::now() < deadline, "the upgraded chunk was dropped");
+        streaming.update(&mut world);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_restored_upgrade_keeps_its_structures_and_ends_at_its_target() {
+    let resources = resources();
+    let record = |status: &str, retrogen: Option<Tag>| {
+        let mut record = old_record(
+            resources.assets.registry,
+            &resources.biomes,
+            crate::chunk::LevelShape::OVERWORLD,
+        );
+        let Tag::Compound(root) = &mut record.tag else {
+            panic!("a compound");
+        };
+        root.insert("status".into(), Tag::String(status.into()));
+        match retrogen {
+            Some(retrogen) => root.insert("retrogen".into(), retrogen),
+            None => root.remove(&"retrogen".into()),
+        };
+        record
+    };
+
+    // Saved between a target of `terrain` and its decoration: no retrogen is left.
+    let (_folder, _, generator) = saved_world(&record("minecraft:terrain", None), &resources);
+    let proto = generator.proto(&mut generator.worker(), 0, 0);
+    let Some(VanillaProto::Ready(chunk)) = proto.downcast_ref::<VanillaProto>() else {
+        panic!("a restored proto");
+    };
+    assert!(chunk.old_structures.is_some(), "its saved structures");
+
+    // An upgrade that ends at features, already past them.
+    let retrogen = Tag::compound([
+        ("target_status", Tag::String("minecraft:features".into())),
+        (
+            "statuses_to_rerun",
+            Tag::List(
+                ["minecraft:biomes", "minecraft:initialize_light"]
+                    .map(|status| Tag::String(status.into()))
+                    .to_vec(),
+            ),
+        ),
+    ]);
+    let (_folder, _, generator) = saved_world(
+        &record("minecraft:noise_biomes", Some(retrogen)),
+        &resources,
+    );
+    let chunk = generator.finish(generator.proto(&mut generator.worker(), 0, 0));
+    assert!(!chunk.no_original_mobs, "original mobs after the upgrade");
 }
 
 /// Every name in a record: compound keys and strings.
