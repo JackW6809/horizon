@@ -2288,9 +2288,9 @@ fn biome_upgrade(tag: &Tag) -> Option<&Tag> {
     }
 }
 
-/// Whether an upgrade rewound a chunk to its noise biomes with its features in place. Nothing
-/// generates it again, so its block biomes are baked as it is read. Horizon's own records are at
-/// `terrain` or later and hold them.
+/// Whether an upgrade rewound a chunk to its noise biomes and reruns neither its terrain nor its
+/// features. Nothing then makes its block biomes, so they are baked as it is read. Horizon's own
+/// records are at `terrain` or later and hold them.
 fn only_biomes_to_bake(tag: &Tag) -> bool {
     tag.get("status")
         .and_then(|status| ChunkStatus::from_nbt(status).ok())
@@ -2299,8 +2299,7 @@ fn only_biomes_to_bake(tag: &Tag) -> bool {
             .get("retrogen")
             .and_then(|data| BelowZeroRetrogen::from_nbt(data).ok())
             .is_some_and(|data| {
-                data.target_status() >= ChunkStatus::Features
-                    && data.reruns(ChunkStatus::Biomes)
+                data.reruns(ChunkStatus::Biomes)
                     && !data.reruns(ChunkStatus::Terrain)
                     && !data.reruns(ChunkStatus::Features)
             })

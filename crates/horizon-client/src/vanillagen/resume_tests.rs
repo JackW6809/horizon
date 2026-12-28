@@ -552,7 +552,7 @@ struct Held {
     chunk: Chunk,
     entered: Mutex<mpsc::Sender<()>>,
     release: Mutex<mpsc::Receiver<()>>,
-    saved: Mutex<Vec<(i32, i32)>>,
+    saves: Persistent<VanillaTerrain>,
 }
 impl ChunkGenerator for Held {
     type Worker = ();
@@ -574,7 +574,7 @@ impl ChunkGenerator for Held {
         self.chunk.clone()
     }
     fn save_finished(&self, chunk: Chunk) {
-        self.saved.lock().unwrap().push((chunk.x, chunk.z));
+        self.saves.save_finished(chunk);
     }
 }
 
@@ -615,7 +615,7 @@ fn an_upgraded_chunk_is_saved_when_it_finishes_out_of_range_or_unloads() {
 
     // The player leaves while it is being finished.
     let mut worker = generator.worker();
-    let (_folder, _, fresh) = saved_world(&record, &resources);
+    let (_folder, save, fresh) = saved_world(&record, &resources);
     let mut around: [Proto; 9] =
         std::array::from_fn(|i| fresh.proto(&mut worker, i as i32 % 3 - 1, i as i32 / 3 - 1));
     fresh.decorate(&mut worker, &mut around);
@@ -626,7 +626,7 @@ fn an_upgraded_chunk_is_saved_when_it_finishes_out_of_range_or_unloads() {
         chunk: fresh.finish(center),
         entered: Mutex::new(entered),
         release: Mutex::new(release),
-        saved: Default::default(),
+        saves: fresh,
     });
     let mut streaming = Streaming::new(held.clone(), context, 4);
     streaming.radius = 1;
@@ -640,11 +640,23 @@ fn an_upgraded_chunk_is_saved_when_it_finishes_out_of_range_or_unloads() {
     streaming.center = (1000, 1000);
     streaming.update(&mut world);
     let_go.send(()).expect("worker waits");
-    while !held.saved.lock().unwrap().contains(&(0, 0)) {
+    // The record is still the old one, which is not a full chunk, until this one is written.
+    let read = || {
+        let chunk = save.load(0, 0, resources.assets.registry, &resources.biomes)?;
+        let entities = save.try_load_entities(0, 0).expect("entities");
+        (!entities.is_empty()).then_some((chunk, entities))
+    };
+    let (chunk, entities) = loop {
+        if let Some(read) = read() {
+            break read;
+        }
         assert!(Instant::now() < deadline, "the upgraded chunk was dropped");
         streaming.update(&mut world);
         std::thread::sleep(Duration::from_millis(5));
-    }
+    };
+    assert_eq!(chunk.get(2, 40, 2), state("minecraft:diamond_block"));
+    assert_eq!(chunk.get(5, 9, 5), state("minecraft:air"));
+    assert_eq!(entities.len(), 1, "{entities:?}");
 }
 
 #[test]
@@ -712,22 +724,9 @@ fn a_restored_upgrade_keeps_its_structures_and_ends_at_its_target() {
     let [_, _, _, _, center, ..] = around;
     kept(&save, &generator, generator.finish(center));
 
-    // An upgrade that ends at features, already past them.
-    let retrogen = Tag::compound([
-        ("target_status", Tag::String("minecraft:features".into())),
-        (
-            "statuses_to_rerun",
-            Tag::List(
-                ["minecraft:biomes", "minecraft:initialize_light"]
-                    .map(|status| Tag::String(status.into()))
-                    .to_vec(),
-            ),
-        ),
-    ]);
-    let mut record = record("minecraft:noise_biomes", Some(retrogen));
-    let Some(Tag::List(sections)) = record.tag.get_mut("sections") else {
-        panic!("sections");
-    };
+    // Rewound to its noise biomes by the datafixer. The save has no seed, so its zoom is seed 0's.
+    let zoom = horizon_core::biome::BiomeZoom::new(horizon_core::biome::obfuscate_seed(0));
+    let [desert, plains] = ["minecraft:desert", "minecraft:plains"].map(|b| resources.biomes.id(b));
     // Desert in the two western quarts of every row, plains in the two eastern ones.
     let halves = Tag::compound([
         (
@@ -743,27 +742,56 @@ fn a_restored_upgrade_keeps_its_structures_and_ends_at_its_target() {
             Tag::LongArray(vec![0xCCCC_CCCC_CCCC_CCCC_u64 as i64]),
         ),
     ]);
-    for section in sections {
-        let Tag::Compound(section) = section else {
-            panic!("a section");
+    for (target, rerun, decorated) in [
+        // An upgrade that ends at features, already past them.
+        (
+            "minecraft:features",
+            &["minecraft:biomes", "minecraft:initialize_light"][..],
+            true,
+        ),
+        // Only its biomes to bake, and its features still to come.
+        ("minecraft:terrain", &["minecraft:biomes"][..], false),
+    ] {
+        let name = |status: &str| Tag::String(status.into());
+        let retrogen = Tag::compound([
+            ("target_status", name(target)),
+            (
+                "statuses_to_rerun",
+                Tag::List(rerun.iter().copied().map(name).collect()),
+            ),
+        ]);
+        let mut record = record("minecraft:noise_biomes", Some(retrogen));
+        let Some(Tag::List(sections)) = record.tag.get_mut("sections") else {
+            panic!("sections");
         };
-        section.remove(&"biomes".into());
-        section.insert("noise_biomes".into(), halves.clone());
-    }
-    let (_folder, save, generator) = saved_world(&record, &resources);
-    let chunk = generator.finish(generator.proto(&mut generator.worker(), 0, 0));
-    assert!(!chunk.no_original_mobs, "original mobs after the upgrade");
-    // It is not decorated again, but its block biomes are still zoomed (the save has no seed).
-    let zoom = horizon_core::biome::BiomeZoom::new(horizon_core::biome::obfuscate_seed(0));
-    let [desert, plains] = ["minecraft:desert", "minecraft:plains"].map(|b| resources.biomes.id(b));
-    for y in -64..320 {
-        for (x, z) in (2..14).flat_map(|x| (2..14).map(move |z| (x, z))) {
-            let [quart, ..] = zoom.quart_at_block(horizon_core::position::BlockPos::new(x, y, z));
-            let expected = if quart < 2 { desert } else { plains };
-            assert_eq!(chunk.biome(x, y, z), expected, "at {x} {y} {z}");
+        for section in sections {
+            let Tag::Compound(section) = section else {
+                panic!("a section");
+            };
+            section.remove(&"biomes".into());
+            section.insert("noise_biomes".into(), halves.clone());
         }
+        let (_folder, save, generator) = saved_world(&record, &resources);
+        let mut worker = generator.worker();
+        let mut around: [Proto; 9] = std::array::from_fn(|i| {
+            generator.proto(&mut worker, i as i32 % 3 - 1, i as i32 / 3 - 1)
+        });
+        if !decorated {
+            generator.decorate(&mut worker, &mut around);
+        }
+        let [_, _, _, _, center, ..] = around;
+        let chunk = generator.finish(center);
+        assert!(!chunk.no_original_mobs, "original mobs after the upgrade");
+        for y in -64..320 {
+            for (x, z) in (2..14).flat_map(|x| (2..14).map(move |z| (x, z))) {
+                let block = horizon_core::position::BlockPos::new(x, y, z);
+                let [quart, ..] = zoom.quart_at_block(block);
+                let expected = if quart < 2 { desert } else { plains };
+                assert_eq!(chunk.biome(x, y, z), expected, "{target}: at {x} {y} {z}");
+            }
+        }
+        kept(&save, &generator, chunk);
     }
-    kept(&save, &generator, chunk);
 }
 
 /// Every name in a record: compound keys and strings.
