@@ -511,7 +511,7 @@ fn worker_context(resources: &Resources) -> Arc<WorkerContext> {
 fn stream_in<G: ChunkGenerator>(
     generator: Arc<G>,
     context: Arc<WorkerContext>,
-) -> (World, Vec<Tag>) {
+) -> (Streaming, World, Vec<Tag>) {
     let mut streaming = Streaming::new(generator, context, 4);
     streaming.radius = 1;
     let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
@@ -528,7 +528,23 @@ fn stream_in<G: ChunkGenerator>(
         .map(|entity| entity.into_parts().0)
         .filter(|tag| tag.get("id") == Some(&Tag::String("minecraft:armor_stand".into())))
         .collect();
-    (world, stands)
+    (streaming, world, stands)
+}
+
+/// Moves the view away until the streamer unloads chunk 0, 0. As in the game, `save` runs once
+/// the unload is planned and the world still holds the chunk.
+fn stream_out(streaming: &mut Streaming, world: &mut World, mut save: impl FnMut(&World)) {
+    streaming.center = (1000, 1000);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while world.chunks.contains_key(&(0, 0)) {
+        assert!(Instant::now() < deadline, "chunk 0, 0 never unloaded");
+        let plan = streaming.plan_update(world);
+        if plan.planned_unloads().contains(&(0, 0)) {
+            save(world);
+        }
+        streaming.finish_update(world, plan);
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Holds chunk 0, 0 in its finishing job until the test lets it go.
@@ -577,18 +593,25 @@ fn an_upgraded_chunk_is_saved_when_it_finishes_out_of_range_or_unloads() {
     // not, the entities it held.
     let (_folder, save, generator) = saved_world(&record, &resources);
     let generator = Arc::new(generator);
-    let (world, stands) = stream_in(generator.clone(), context.clone());
+    let (mut streaming, mut world, stands) = stream_in(generator.clone(), context.clone());
     assert_eq!(stands.len(), 1);
-    if world.modified.contains(&(0, 0)) {
-        let mut chunk = (**world.chunks.get(&(0, 0)).expect("loaded")).clone();
-        chunk.entities = stands;
-        generator.save_finished(chunk);
-    } else {
-        save.save_entities(vec![((0, 0), stands)])
+    let mut saves = 0;
+    stream_out(&mut streaming, &mut world, |world| {
+        saves += 1;
+        if world.modified.contains(&(0, 0)) {
+            let chunk = world.chunks.get(&(0, 0)).expect("still loaded").clone();
+            save.save_later(&[chunk], resources.assets.registry, &resources.biomes)
+                .expect("chunk");
+        }
+        save.save_entities(vec![((0, 0), stands.clone())])
             .expect("entities");
-    }
-    let (_, stands) = stream_in(generator.clone(), context.clone());
+    });
+    assert_eq!(saves, 1, "planned once, while loaded");
+    let (_, world, stands) = stream_in(generator.clone(), context.clone());
     assert_eq!(stands.len(), 1, "reloading duplicated the armour stand");
+    let state = |name: &str| resources.assets.registry.default_state(name).expect(name).0;
+    let chunk = world.chunks.get(&(0, 0)).expect("reloaded");
+    assert_eq!(chunk.get(2, 40, 2), state("minecraft:diamond_block"));
 
     // The player leaves while it is being finished.
     let mut worker = generator.worker();
@@ -628,6 +651,40 @@ fn an_upgraded_chunk_is_saved_when_it_finishes_out_of_range_or_unloads() {
 #[ignore = "daily"]
 fn a_restored_upgrade_keeps_its_structures_and_ends_at_its_target() {
     let resources = resources();
+    let village: (Arc<str>, (i32, i32)) = ("minecraft:village_plains".into(), (3, -2));
+    let mineshaft = Tag::compound([
+        ("id", Tag::String("minecraft:mineshaft".into())),
+        ("ChunkX", Tag::Int(0)),
+        ("ChunkZ", Tag::Int(0)),
+        ("references", Tag::Int(0)),
+        ("Children", Tag::List(Vec::new())),
+    ]);
+    let structures = Tag::compound([
+        (
+            "References",
+            Tag::compound([(
+                "minecraft:village_plains",
+                Tag::LongArray(vec![3 | -2 << 32]),
+            )]),
+        ),
+        (
+            "starts",
+            Tag::compound([("minecraft:mineshaft", mineshaft.clone())]),
+        ),
+    ]);
+    // Finished, saved and read again, it still has both.
+    let kept = |save: &SaveDir, generator: &Persistent<VanillaTerrain>, chunk: Chunk| {
+        assert!(chunk.structure_refs.contains(&village), "the reference");
+        generator.save_finished(chunk);
+        let read = save
+            .load(0, 0, resources.assets.registry, &resources.biomes)
+            .expect("saved as full");
+        assert!(read.structure_refs.contains(&village), "the reference");
+        let record = save.raw_chunk(0, 0).expect("record");
+        let starts = record.tag.get("structures").and_then(|s| s.get("starts"));
+        let start = starts.and_then(|s| s.get("minecraft:mineshaft"));
+        assert_eq!(start, Some(&mineshaft));
+    };
     let record = |status: &str, retrogen: Option<Tag>| {
         let mut record = old_record(
             resources.assets.registry,
@@ -638,6 +695,7 @@ fn a_restored_upgrade_keeps_its_structures_and_ends_at_its_target() {
             panic!("a compound");
         };
         root.insert("status".into(), Tag::String(status.into()));
+        root.insert("structures".into(), structures.clone());
         match retrogen {
             Some(retrogen) => root.insert("retrogen".into(), retrogen),
             None => root.remove(&"retrogen".into()),
@@ -646,12 +704,13 @@ fn a_restored_upgrade_keeps_its_structures_and_ends_at_its_target() {
     };
 
     // Saved between a target of `terrain` and its decoration: no retrogen is left.
-    let (_folder, _, generator) = saved_world(&record("minecraft:terrain", None), &resources);
-    let proto = generator.proto(&mut generator.worker(), 0, 0);
-    let Some(VanillaProto::Ready(chunk)) = proto.downcast_ref::<VanillaProto>() else {
-        panic!("a restored proto");
-    };
-    assert!(chunk.old_structures.is_some(), "its saved structures");
+    let (_folder, save, generator) = saved_world(&record("minecraft:terrain", None), &resources);
+    let mut worker = generator.worker();
+    let mut around: [Proto; 9] =
+        std::array::from_fn(|i| generator.proto(&mut worker, i as i32 % 3 - 1, i as i32 / 3 - 1));
+    generator.decorate(&mut worker, &mut around);
+    let [_, _, _, _, center, ..] = around;
+    kept(&save, &generator, generator.finish(center));
 
     // An upgrade that ends at features, already past them.
     let retrogen = Tag::compound([
@@ -665,12 +724,46 @@ fn a_restored_upgrade_keeps_its_structures_and_ends_at_its_target() {
             ),
         ),
     ]);
-    let (_folder, _, generator) = saved_world(
-        &record("minecraft:noise_biomes", Some(retrogen)),
-        &resources,
-    );
+    let mut record = record("minecraft:noise_biomes", Some(retrogen));
+    let Some(Tag::List(sections)) = record.tag.get_mut("sections") else {
+        panic!("sections");
+    };
+    // Desert in the two western quarts of every row, plains in the two eastern ones.
+    let halves = Tag::compound([
+        (
+            "palette",
+            Tag::List(
+                ["minecraft:desert", "minecraft:plains"]
+                    .map(|name| Tag::String(name.into()))
+                    .to_vec(),
+            ),
+        ),
+        (
+            "data",
+            Tag::LongArray(vec![0xCCCC_CCCC_CCCC_CCCC_u64 as i64]),
+        ),
+    ]);
+    for section in sections {
+        let Tag::Compound(section) = section else {
+            panic!("a section");
+        };
+        section.remove(&"biomes".into());
+        section.insert("noise_biomes".into(), halves.clone());
+    }
+    let (_folder, save, generator) = saved_world(&record, &resources);
     let chunk = generator.finish(generator.proto(&mut generator.worker(), 0, 0));
     assert!(!chunk.no_original_mobs, "original mobs after the upgrade");
+    // It is not decorated again, but its block biomes are still zoomed (the save has no seed).
+    let zoom = horizon_core::biome::BiomeZoom::new(horizon_core::biome::obfuscate_seed(0));
+    let [desert, plains] = ["minecraft:desert", "minecraft:plains"].map(|b| resources.biomes.id(b));
+    for y in -64..320 {
+        for (x, z) in (2..14).flat_map(|x| (2..14).map(move |z| (x, z))) {
+            let [quart, ..] = zoom.quart_at_block(horizon_core::position::BlockPos::new(x, y, z));
+            let expected = if quart < 2 { desert } else { plains };
+            assert_eq!(chunk.biome(x, y, z), expected, "at {x} {y} {z}");
+        }
+    }
+    kept(&save, &generator, chunk);
 }
 
 /// Every name in a record: compound keys and strings.

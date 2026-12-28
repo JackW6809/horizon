@@ -891,38 +891,36 @@ pub(super) struct Upgrade {
     retrogen: BelowZeroRetrogen,
     saved_biomes: Vec<[Option<BiomeId>; 64]>,
 }
-impl Upgrade {
-    /// `ProtoChunk.fillNoiseBiomesFromNoise` of an upgrading chunk: only y -64..-1 is sampled,
-    /// where a biome that is not one of the new cave biomes gives way to the old one at y 0.
-    fn biomes(
-        &self,
-        generated: &BiomeChunk<BiomeId>,
-        level_min_y: i32,
-        names: &[Arc<str>],
-    ) -> Result<BiomeChunk<BiomeId>, String> {
-        let mut out = generated.clone();
-        for (index, saved) in self.saved_biomes.iter().enumerate() {
-            let Some(mut values) = out.section(index).copied() else {
-                break;
-            };
-            for (value, saved) in values.iter_mut().zip(saved) {
-                *value = saved.unwrap_or(*value);
-            }
-            out.set_section(index, values);
+/// `ProtoChunk.fillNoiseBiomesFromNoise` of an upgrading chunk: only y -64..-1 is sampled,
+/// where a biome that is not one of the new cave biomes gives way to the old one at y 0.
+fn upgrading_biomes(
+    saved: &[[Option<BiomeId>; 64]],
+    generated: &BiomeChunk<BiomeId>,
+    level_min_y: i32,
+    names: &[Arc<str>],
+) -> Result<BiomeChunk<BiomeId>, String> {
+    let mut out = generated.clone();
+    for (index, saved) in saved.iter().enumerate() {
+        let Some(mut values) = out.section(index).copied() else {
+            break;
+        };
+        for (value, saved) in values.iter_mut().zip(saved) {
+            *value = saved.unwrap_or(*value);
         }
-        let min_y = level_min_y.max(-64);
-        if min_y < 0 {
-            out.fill_with_retrogen(
-                min_y,
-                -1,
-                true,
-                |quart| Ok::<_, String>(*generated.noise_biome(quart)),
-                |id| names.get(id.0 as usize).map(AsRef::as_ref),
-            )
-            .map_err(|e| format!("{e:?}"))?;
-        }
-        Ok(out)
+        out.set_section(index, values);
     }
+    let min_y = level_min_y.max(-64);
+    if min_y < 0 {
+        out.fill_with_retrogen(
+            min_y,
+            -1,
+            true,
+            |quart| Ok::<_, String>(*generated.noise_biome(quart)),
+            |id| names.get(id.0 as usize).map(AsRef::as_ref),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    }
+    Ok(out)
 }
 
 /// `NoiseGeneratorSettings`' `default_block` and `default_fluid`: a block state
@@ -1330,6 +1328,16 @@ where
         fill_result.map_err(stage("biomes"))?;
         self.apply_mod_biomes(pos, &mut chunk)
             .map_err(stage("biomes"))?;
+        // `upscaleBiomes` and the surface of the chunks beside an old one read what its upgrade
+        // makes of its biomes, not what would generate there.
+        if let Some(saved) = self
+            .old_world
+            .get()
+            .and_then(|world| world.upgrading_biomes(pos.x, pos.z))
+        {
+            chunk = upgrading_biomes(&saved, &chunk, min, &self.data.biome_names)
+                .map_err(stage("biomes"))?;
+        }
         let chunk = Arc::new(chunk);
         self.biome_cache.insert((pos.x, pos.z), chunk.clone());
         Ok(Some(chunk))
@@ -1503,11 +1511,14 @@ where
             if i == 4
                 && let Some(upgrade) = &upgrade
             {
-                // This chunk's own copy: the shared cache keeps the generator's.
                 chunk = Arc::new(
-                    upgrade
-                        .biomes(&chunk, self.settings.level_min_y, &data.biome_names)
-                        .map_err(stage("biomes"))?,
+                    upgrading_biomes(
+                        &upgrade.saved_biomes,
+                        &chunk,
+                        self.settings.level_min_y,
+                        &data.biome_names,
+                    )
+                    .map_err(stage("biomes"))?,
                 );
             }
             let mut last = None;

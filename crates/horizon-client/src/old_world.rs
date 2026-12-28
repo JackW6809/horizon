@@ -10,6 +10,7 @@ use std::{
 use {
     horizon_core::nbt::Tag,
     horizon_world::{
+        chunk_status::ChunkStatus,
         registry::BlockStateId,
         worldgen::{
             biome::BiomeId,
@@ -236,8 +237,24 @@ impl OldWorld for SavedOldWorld {
         if let Some(found) = self.kept_biomes.lock().unwrap().get(&(x, z)) {
             return found.clone();
         }
-        let made = (|| {
-            // A chunk still to be upgraded runs the biome step again.
+        // Once its noise biomes are made they are never sampled again.
+        let kept = self.save.saved_noise_biomes(x, z, &self.biomes);
+        let kept = kept.filter(|(.., status)| *status >= ChunkStatus::NoiseBiomes);
+        let kept = kept.and_then(|(layout, sections, _)| {
+            let (min, height) = (layout.min_y(), layout.height());
+            let mut noise = BiomeChunk::new(ChunkPos::new(x, z), min, height, BiomeId(0)).ok()?;
+            noise
+                .fill(min, min + height - 1, |[qx, qy, qz]| {
+                    let section = &sections[(qy - (min >> 2)) as usize / 4];
+                    let at = (qy & 3) << 4 | (qz & 3) << 2 | (qx & 3);
+                    let id = section.get(at as usize) as u16;
+                    Ok::<_, ()>(self.client_to_generator_biome(id))
+                })
+                .ok()?;
+            Some(Arc::new(noise))
+        });
+        let made = kept.or_else(|| {
+            // A chunk still to be upgraded runs the biome step again (`upgrading_biomes`).
             let chunk = self.old_chunk(x, z, false)?;
             let (min, height) = (chunk.min_y(), chunk.sections.len() as i32 * 16);
             let mut biomes = BiomeChunk::new(ChunkPos::new(x, z), min, height, BiomeId(0)).ok()?;
@@ -247,13 +264,26 @@ impl OldWorld for SavedOldWorld {
                 })
                 .ok()?;
             Some(Arc::new(biomes))
-        })();
+        });
         let mut cache = self.kept_biomes.lock().unwrap();
         if cache.len() > 4096 {
             cache.clear();
         }
         cache.insert((x, z), made.clone());
         made
+    }
+    fn upgrading_biomes(&self, x: i32, z: i32) -> Option<Vec<[Option<BiomeId>; 64]>> {
+        if !self.is_old(x, z) {
+            return None;
+        }
+        let (_, sections, status) = self.save.saved_noise_biomes(x, z, &self.biomes)?;
+        (status < ChunkStatus::NoiseBiomes).then(|| {
+            let known = |id: u32| self.data.biome_id(&self.biomes.get(id as u16).name);
+            sections
+                .iter()
+                .map(|section| std::array::from_fn(|i| known(section.get(i))))
+                .collect()
+        })
     }
 }
 

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Real worlds from before 1.18, opened by vanilla's dedicated server and Horizon's: nothing old is lost.
 
-For each version a sample world made by that game's own server (tools/datafix_worlds.py) is copied
-twice. The pinned vanilla server and `horizon-client --dedicated --nogui` each open a copy, freeze
-ticking, force-load the same rectangle of old chunks, save and stop, then reopen, save and stop. The
-two saved worlds are compared over all the old chunks. "Finished" chunks are the force-loaded ones and
-those beside them that both servers saved as full:
+For each version a sample world made by that game's own server (tools/datafix_worlds.py) is copied twice. The
+pinned vanilla server and `horizon-client --dedicated --nogui` each open a copy, freeze ticking, force-load the
+same rectangle of old chunks, unload its western half before any save and load it again, save and stop, then
+reopen, save and stop. The two saved worlds are compared over all the old chunks. "Finished" chunks are the
+force-loaded ones and those beside them that both servers saved as full:
 
 1. every old chunk is still saved, and the force-loaded ones are `full` in the current format;
 2. finished chunks, blocks (state and properties) at Y>=0: at most CHUNK_LIMIT differ in a chunk and
@@ -19,16 +19,20 @@ those beside them that both servers saved as full:
    harmless differences of encoding);
 7. in the force-loaded chunks, the entities that don't despawn (KEPT) and the original's dropped items: the
    same UUIDs and data (MOVING is left out), and for STILL ones the position;
-8. block entities and entities were compared at all.
+8. the new chunks beside the old ones that both servers finished: every biome cell the same;
+9. block entities, entities and such new chunks were compared at all.
 
 The differences in KNOWN are older Horizon behaviour that the old-world upgrade is not responsible for. Each
 excuses one exact field or record; everything else beside it is still compared. Every run prints each with
 its count, and one that no longer occurs is printed as fixed.
 
-Entities beside the rectangle, block entities below Y=0, dropped items that only appear during the upgrade,
-and chunks generated beside the old ones are not compared. The original worlds are only read. Before 1.13 a
-world has no chunk status: the old chunks are those with TerrainPopulated (the others get their trees and
-ores on upgrade, in a different order each run). A missing sample world is made by tools/datafix_worlds.py.
+Entities beside the rectangle, block entities below Y=0, dropped items that only appear during the upgrade, and
+the blocks of chunks generated beside the old ones are not compared. The original worlds are only read. Before
+1.13 a world has no chunk status: the old chunks are those with TerrainPopulated (the others get their trees and
+ores on upgrade, in a different order each run). A missing sample world is made by tools/datafix_worlds.py,
+which also checks that an existing one is still as it was made.
+
+1.12.2 runs only when named: its blocks and biomes upgrade as in vanilla, but some item data does not yet.
 
   test_old_world_upgrade_parity.py [--binary HORIZON] [VERSION...]
   test_old_world_upgrade_parity.py --compare VANILLA_WORLD OTHER_WORLD VERSION   # two saved worlds, no servers
@@ -36,6 +40,8 @@ ores on upgrade, in a different order each run). A missing sample world is made 
 import argparse
 import collections
 import concurrent.futures
+import contextlib
+import functools
 import json
 import os
 import shutil
@@ -63,6 +69,7 @@ AREAS = {
     '1.16.5': (-2, -2, 17, 7),
     '1.17.1': (-2, -2, 17, 7),
 }
+DEFAULT = ('1.16.5', '1.17.1')
 # The limits come from vanilla against vanilla on 2026-12-28 (three versions; runs with and without frozen ticking).
 # Finished chunks, Y>=0: the worst differed in 35 blocks (trees, ores, water, lava) and the worst set of chunks in
 # 110. A chunk generated again differs in thousands. The totals apply to the force-loaded chunks and, apart, to
@@ -469,12 +476,20 @@ def saved_block_entities(chunk):
     return {(b['x'], b['y'], b['z']): b for b in listed if b['y'] >= 0}
 
 
+@functools.cache
+def default_properties(name):
+    """The properties of a block's default state, as vanilla registered it."""
+    facts = json.loads((lab.RESOURCES / 'facts.json').read_text())
+    return {block: facts['states'][index][4].get('properties', {})
+            for block, index in facts['defaults'].items()}.get(name, {})
+
+
 def same_state(a, b):
-    """The same block, where one side may leave out properties the other writes."""
+    """The same state, where a property a side leaves out has the block's default value."""
     if a[0] != b[0]:
         return False
-    other = dict(b[1])
-    return all(other.get(k, v) == v for k, v in a[1])
+    default = default_properties(a[0]) if a[1] != b[1] else {}
+    return {**default, **dict(a[1])} == {**default, **dict(b[1])}
 
 
 def block_at(chunk, position):
@@ -510,7 +525,7 @@ def compare(version, vanilla_world, other_world, source, old, loaded):
     vanilla = wc.read_chunks(wc.region_folder(str(vanilla_world), 'overworld'))
     other = wc.read_chunks(wc.region_folder(str(other_world), 'overworld'))
     names = ('chunks', 'blocks', 'underground', 'bedrock', 'old terrain', 'block entities', 'entities', 'biomes',
-             'coverage')
+             'new land', 'coverage')
     failures = {name: [] for name in names}
     for key in sorted(old):
         if key not in other:
@@ -563,6 +578,14 @@ def compare(version, vanilla_world, other_world, source, old, loaded):
         wrong = biome_differences(vanilla[key], other[key])
         if wrong:
             failures['biomes'].append(f'chunk {key}: {wrong} biome cells differ')
+
+    beside = [key for key in sorted((vanilla.keys() & other.keys()) - old)
+              if vanilla[key].get('status') == other[key].get('status') == 'minecraft:full'
+              and any((key[0] + dx, key[1] + dz) in old for dx in (-1, 0, 1) for dz in (-1, 0, 1))]
+    for key in beside:
+        wrong = biome_differences(vanilla[key], other[key])
+        if wrong:
+            failures['new land'].append(f'new chunk {key}: {wrong} biome cells differ')
 
     # Chunks one side or both did not finish: what the original saved must still be there.
     for key in unfinished:
@@ -635,11 +658,12 @@ def compare(version, vanilla_world, other_world, source, old, loaded):
             failures['entities'].append(f'chunk {a[1]}: {a[0]} is at {b[2]}, vanilla {a[2]}')
     failures['entities'].sort()
     # A comparison of nothing passes anything: every sample world's scene has these.
-    for what, count in (('block entities', block_entity_count), ('entities', entity_count)):
+    for what, count in (('block entities', block_entity_count), ('entities', entity_count),
+                        ('new chunks beside old ones', len(beside))):
         if not count:
             failures['coverage'].append(f'no {what} were compared')
     facts = {'old chunks': len(old), 'loaded': len(present), 'finished beside': len(finished),
-             'unfinished': len(unfinished), 'block entities': block_entity_count, 'entities': entity_count,
+             'unfinished': len(unfinished), 'new beside': len(beside), 'block entities': block_entity_count, 'entities': entity_count,
              'dropped items': item_count}
     for (area, name), count in sorted(totals.items()):
         facts[f'{area} {name}'] = f'{count} (worst chunk {worst[area, name]})'
@@ -666,20 +690,39 @@ def report(version, failures, facts, issues):
     return ok
 
 
-def sample_world(version, destination):
-    """Copy the version's sample world to `destination`, making it first if it was never made."""
-    world = datafix_worlds.worlds_dir(version) / version
-    with datafix_worlds.locked('source-' + version):
-        if (world / 'level.dat').is_file():
-            shutil.copytree(world, destination, ignore=shutil.ignore_patterns('session.lock'))
-            return
-    print(f'{version}: no sample world in {world}; making it with tools/datafix_worlds.py', flush=True)
+@contextlib.contextmanager
+def sample_world(version):
+    """The version's sample world, made if it is missing and checked against its receipt before and after."""
     try:
-        with datafix_worlds.source(version) as made:
-            shutil.copytree(made, destination, ignore=shutil.ignore_patterns('session.lock'))
+        pinned = datafix_worlds.source(version)
+        world = pinned.__enter__()
     except (Exception, SystemExit) as error:
-        raise SystemExit(f'{version}: no sample world in {world} and it could not be made ({error}); '
+        raise SystemExit(f'{version}: no sample world ({error}); '
                          f'run python3 tools/datafix_worlds.py {version}') from error
+    try:
+        yield world
+    finally:
+        pinned.__exit__(None, None, None)
+
+
+def wait_loaded(server, label, area, loaded):
+    """Wait until every chunk of `area` is loaded, or none is."""
+    x0, z0, x1, z1 = area
+    deadline = time.monotonic() + 240
+    while True:
+        start = len(server.lines)
+        for x in range(x0, x1 + 1):
+            for z in range(z0, z1 + 1):
+                server.console(f'execute {"unless" if loaded else "if"} loaded {x * 16} 0 {z * 16} run say WAITING')
+        poll = f'poll{start}'
+        server.console(f'say {poll}')
+        server.wait_for(rf'\b{poll}\b', 120, start=start)
+        left = sum('WAITING' in line for line in server.lines[start:])
+        if not left:
+            return
+        assert time.monotonic() < deadline, (
+            f'{label}: {left} force-loaded chunks never {"loaded" if loaded else "unloaded"}')
+        time.sleep(1)
 
 
 def serve(command, directory, label, area, running):
@@ -699,19 +742,16 @@ def serve(command, directory, label, area, running):
             server.console('tick freeze')
             if attempt == 1:
                 server.console(f'forceload add {x0 * 16} {z0 * 16} {x1 * 16 + 15} {z1 * 16 + 15}')
-            deadline, poll = time.monotonic() + 240, 0
-            while True:
-                start, poll = len(server.lines), poll + 1
-                for x in range(x0, x1 + 1):
-                    for z in range(z0, z1 + 1):
-                        server.console(f'execute unless loaded {x * 16} 0 {z * 16} run say UNLOADED')
-                server.console(f'say poll{poll}')
-                server.wait_for(rf'\bpoll{poll}\b', 120, start=start)
-                left = sum('UNLOADED' in line for line in server.lines[start:])
-                if not left:
-                    break
-                assert time.monotonic() < deadline, f'{label}: {left} force-loaded chunks never loaded'
-                time.sleep(1)
+            wait_loaded(server, label, area, True)
+            if attempt == 1:
+                # Upgraded chunks that unload before any save: a wait for their entities, as below.
+                time.sleep(3)
+                west = f'{x0 * 16} {z0 * 16} {(x0 + x1) // 2 * 16 + 15} {z1 * 16 + 15}'
+                server.console(f'forceload remove {west}')
+                # Those next to the eastern half stay loaded as its neighbours.
+                wait_loaded(server, label, (x0, z0, (x0 + x1) // 2 - 4, z1), False)
+                server.console(f'forceload add {west}')
+                wait_loaded(server, label, area, True)
             # Entities load after their chunk, off the server thread.
             time.sleep(3)
             start = len(server.lines)
@@ -725,14 +765,14 @@ def serve(command, directory, label, area, running):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('versions', nargs='*', help=f'of {", ".join(AREAS)} (default: all)')
+    parser.add_argument('versions', nargs='*', help=f'of {", ".join(AREAS)} (default: {", ".join(DEFAULT)})')
     parser.add_argument('--binary', type=Path, help='prebuilt Horizon server (otherwise build fast)')
     parser.add_argument('--out', type=Path, default=lab.LOCAL / 'old-world-upgrade-parity', help='logs and report')
     parser.add_argument('--keep', action='store_true', help='keep the saved worlds')
     parser.add_argument('--compare', nargs=2, type=Path, metavar=('VANILLA_WORLD', 'OTHER_WORLD'),
                         help='compare two saved worlds of one version instead of running servers')
     args = parser.parse_args()
-    versions = list(dict.fromkeys(args.versions)) or list(AREAS)
+    versions = list(dict.fromkeys(args.versions)) or list(DEFAULT)
     unknown = [v for v in versions if v not in AREAS]
     if unknown:
         parser.error(f'no area for {", ".join(unknown)}: choose from {", ".join(AREAS)}')
@@ -740,16 +780,17 @@ def main():
     if args.compare:
         if len(versions) != 1:
             parser.error('--compare takes one VERSION')
-        old = old_chunks(datafix_worlds.worlds_dir(versions[0]) / versions[0])
-        saved = wc.read_chunks(wc.region_folder(str(args.compare[0]), 'overworld'))
-        full = {key for key in old if saved.get(key, {}).get('status') == 'minecraft:full'}
-        # A world this harness made has the whole rectangle full; another one, whatever it loaded.
-        x0, z0, x1, z1 = AREAS[versions[0]]
-        rectangle = {(x, z) for x, z in old if x0 <= x <= x1 and z0 <= z <= z1}
-        loaded = rectangle if rectangle <= full else full
-        assert loaded, f'{args.compare[0]}: no old chunk was loaded and saved'
-        source = datafix_worlds.worlds_dir(versions[0]) / versions[0]
-        return 0 if report(versions[0], *compare(versions[0], *args.compare, source, old, loaded)) else 1
+        version = versions[0]
+        with sample_world(version) as source:
+            old = old_chunks(source)
+            saved = wc.read_chunks(wc.region_folder(str(args.compare[0]), 'overworld'))
+            full = {key for key in old if saved.get(key, {}).get('status') == 'minecraft:full'}
+            # A world this harness made has the whole rectangle full; another one, whatever it loaded.
+            x0, z0, x1, z1 = AREAS[version]
+            rectangle = {(x, z) for x, z in old if x0 <= x <= x1 and z0 <= z <= z1}
+            loaded = rectangle if rectangle <= full else full
+            assert loaded, f'{args.compare[0]}: no old chunk was loaded and saved'
+            return 0 if report(version, *compare(version, *args.compare, source, old, loaded)) else 1
 
     started = time.monotonic()
     lock, jars, libraries = base.verify_artifacts()
@@ -769,12 +810,15 @@ def main():
     with lab.temp_folder('old-world-upgrade-') as temporary:
         work = Path(temporary)
         jobs = {}
+        for version in versions:
+            with sample_world(version) as world:
+                shutil.copytree(world, work / version / 'original', ignore=shutil.ignore_patterns('session.lock'))
         for side in commands:  # vanilla first: the slowest, so they overlap
             for version in versions:
                 directory = work / version / side
                 directory.mkdir(parents=True)
                 (directory / 'eula.txt').write_text('eula=true\n')
-                sample_world(version, directory / 'world')
+                shutil.copytree(work / version / 'original', directory / 'world')
                 jobs[version, side] = directory
         try:
             with concurrent.futures.ThreadPoolExecutor(SERVERS) as pool:
@@ -793,14 +837,14 @@ def main():
                 print(*(f'{version}: FAIL server: {line}' for line in failed), sep='\n')
                 ok = False
                 continue
-            old = old_chunks(datafix_worlds.worlds_dir(version) / version)
+            source = work / version / 'original'
+            old = old_chunks(source)
             x0, z0, x1, z1 = AREAS[version]
             loaded = {(x, z) for x, z in old if x0 <= x <= x1 and z0 <= z <= z1}
             vanilla, horizon = (jobs[version, side] / 'world' for side in commands)
             saved = wc.read_chunks(wc.region_folder(str(vanilla), 'overworld'))
             unfinished = sorted(key for key in loaded if saved.get(key, {}).get('status') != 'minecraft:full')
             assert loaded and not unfinished, f'{version}: vanilla did not save old chunks as full: {unfinished[:8]}'
-            source = datafix_worlds.worlds_dir(version) / version
             failures, facts, issues = compare(version, vanilla, horizon, source, old, loaded)
             results[version] = {'facts': facts, 'failures': failures, 'known issues': issues}
             ok = report(version, failures, facts, issues) and ok

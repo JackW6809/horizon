@@ -2288,6 +2288,29 @@ fn biome_upgrade(tag: &Tag) -> Option<&Tag> {
     }
 }
 
+/// Whether an upgrade rewound a chunk to its noise biomes with its features in place. Nothing
+/// generates it again, so its block biomes are baked as it is read. Horizon's own records are at
+/// `terrain` or later and hold them.
+fn only_biomes_to_bake(tag: &Tag) -> bool {
+    tag.get("status")
+        .and_then(|status| ChunkStatus::from_nbt(status).ok())
+        == Some(ChunkStatus::NoiseBiomes)
+        && tag
+            .get("retrogen")
+            .and_then(|data| BelowZeroRetrogen::from_nbt(data).ok())
+            .is_some_and(|data| {
+                data.target_status() >= ChunkStatus::Features
+                    && data.reruns(ChunkStatus::Biomes)
+                    && !data.reruns(ChunkStatus::Terrain)
+                    && !data.reruns(ChunkStatus::Features)
+            })
+}
+
+/// The status the record is at, whatever its upgrade is bound for.
+fn record_status(tag: &Tag) -> Option<String> {
+    text(tag.get("status").or_else(|| tag.get("Status")))
+}
+
 fn chunk_status(tag: &Tag) -> Option<String> {
     text(
         biome_upgrade(tag)
@@ -2687,6 +2710,31 @@ pub fn encode_proto(
     }
     root
 }
+/// The `noise_biomes` of a record's sections, one container per section of the level.
+fn noise_biomes(
+    tag: &Tag,
+    biomes: &Biomes,
+    layout: ColumnLayout,
+) -> Option<Vec<PalettedContainer>> {
+    let Some(Tag::List(sections)) = tag.get("sections") else {
+        return None;
+    };
+    if !sections.iter().any(|s| s.get("noise_biomes").is_some()) {
+        return None;
+    }
+    let mut values = vec![PalettedContainer::new(BIOME_STRATEGY, 0); layout.sections()];
+    for section in sections {
+        if let Some(y) = number(section.get("Y"))
+            && let Some(si) = layout.section_index(y as i32 * 16)
+            && let Some(container) = section
+                .get("noise_biomes")
+                .and_then(|b| biome_palette(b, biomes, false))
+        {
+            values[si] = container;
+        }
+    }
+    Some(values)
+}
 /// A proto chunk generation can resume: `terrain` (written to by a
 /// neighbour's decoration) up to `spawn`. Earlier statuses hold nothing that
 /// generating the chunk again doesn't reproduce, but for a chunk from before the world reached
@@ -2740,30 +2788,7 @@ pub fn decode_proto(
         && retrogen
             .as_ref()
             .is_some_and(|data| data.reruns(ChunkStatus::Terrain));
-    let noise_biomes = root.tag.get("sections").and_then(|tag| {
-        let Tag::List(sections) = tag else {
-            return None;
-        };
-        if !sections.iter().any(|s| s.get("noise_biomes").is_some()) {
-            return None;
-        }
-        let mut values = vec![PalettedContainer::new(BIOME_STRATEGY, 0); layout.sections()];
-        for section in sections {
-            let Some(y) = number(section.get("Y")) else {
-                continue;
-            };
-            let Some(si) = layout.section_index(y as i32 * 16) else {
-                continue;
-            };
-            if let Some(container) = section
-                .get("noise_biomes")
-                .and_then(|b| biome_palette(b, biomes, false))
-            {
-                values[si] = container;
-            }
-        }
-        Some(values)
-    });
+    let noise_biomes = noise_biomes(&root.tag, biomes, layout);
     let base = number(root.tag.get("yPos")).map_or(column.min_y(), |y| y as i32 * 16);
     if let Some(Tag::List(sections)) = root.tag.get("PostProcessing") {
         for (si, marks) in sections.iter().enumerate() {
@@ -5020,7 +5045,7 @@ impl SaveDir {
     /// Complete datafix 5116 without regenerating player-edited terrain. Read only
     /// the neighbours' palettes, never recursively load or generate a chunk.
     fn bake_upgraded_biomes(&self, tag: &Tag, chunk: &mut Chunk, biomes: &Biomes) {
-        if biome_upgrade(tag).is_none() {
+        if !only_biomes_to_bake(tag) {
             return;
         }
         let seed = self
@@ -5203,6 +5228,19 @@ impl SaveDir {
     /// Whether fluid tank names from loaded block entities should be interned.
     pub(crate) fn trusted_fluid_load(&self) -> bool {
         self.trusted_fluid_load
+    }
+    /// The noise biomes a chunk's record still carries (`ProtoChunk.getNoiseBiomeChunk`), one
+    /// container per section of the level, and the status the record is at.
+    pub(crate) fn saved_noise_biomes(
+        &self,
+        x: i32,
+        z: i32,
+        biomes: &Biomes,
+    ) -> Option<(ColumnLayout, Vec<PalettedContainer>, ChunkStatus)> {
+        let root = self.read_record("region", x, z)?;
+        let status = ChunkStatus::parse(&record_status(&root.tag)?).ok()?;
+        let layout = self.shape.column();
+        Some((layout, noise_biomes(&root.tag, biomes, layout)?, status))
     }
     /// A proto chunk saved before it became final (`decode_proto`).
     pub fn load_proto(
