@@ -1,0 +1,2 @@
+# tools/test_old_world_upgrade_parity.py: what an old world keeps once it ticks.
+horizon-client game::item_entities::saved_health_tests::a_dropped_item_saved_without_health_stays_until_burnt lib daily resources

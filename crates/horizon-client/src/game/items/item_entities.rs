@@ -501,6 +501,7 @@ impl Game<'_> {
             // before `ItemEntity.tick` moves it.
             let (start, start_in_lava) =
                 (item.position, item.in_lava(&self.world, self.res.facts()));
+            let start_health = item.health;
             let mut at_turn = |item: &mut ItemEntity| {
                 // `getEntityCollisions(entity, bounds.expandTowards(movement))`: the boxes around
                 // where the item can reach this tick.
@@ -591,7 +592,8 @@ impl Game<'_> {
                 })
             };
             self.post_item_hits(merging, burning.events, start);
-            if item.health <= 0 {
+            // `ItemEntity.hurtServer` discards; a saved `Health` of 0 alone does not.
+            if item.health <= 0 && item.health < start_health {
                 removed[i] = true;
                 if provenance && !fake_item {
                     gone.push((
@@ -2007,5 +2009,32 @@ mod pickup_area_tests {
         assert!(!game.pickup_area(&player).contains(beside));
         game.riding = Some(horse);
         assert!(game.pickup_area(&player).contains(beside));
+    }
+}
+
+#[cfg(test)]
+mod saved_health_tests {
+    use horizon_client::items::ItemStack;
+
+    /// `ItemEntity.tick` discards nothing over a loaded `Health` of 0; a burn does.
+    #[test]
+    #[ignore = "daily"]
+    fn a_dropped_item_saved_without_health_stays_until_burnt() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.world = horizon_client::world::World::new(game.res.facts().air, 1);
+            let column = std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0));
+            game.world.chunks.insert((0, 0), column);
+            let book = ItemStack::new("minecraft:written_book", 1);
+            game.spawn_item(book, [8.5, 64.0, 8.5], [0.0; 3], 10);
+            game.dropped[0].health = 0;
+            game.ticked_entities_through = game.next_entity;
+            for _ in 0..3 {
+                game.tick_items();
+            }
+            assert_eq!(game.dropped.len(), 1);
+            game.dropped[0].fire_ticks = 20;
+            game.tick_items();
+            assert!(game.dropped.is_empty());
+        });
     }
 }

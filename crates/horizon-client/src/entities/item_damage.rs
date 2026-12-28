@@ -16,13 +16,18 @@ impl ItemHits {
     /// leaves when that empties it (`ItemStack.onDestroyed`). A destroyed item
     /// takes no more hits: `Entity.checkInsideBlocks` stops at
     /// `!Entity.isAlive()` and `InsideBlockEffectApplier.applyAndClear` skips
-    /// the effects still queued.
+    /// the effects still queued. An item loaded with no health is alive until
+    /// its first hit (`ItemEntity.tick` never reads the health).
     pub fn hit(&mut self, item: &mut ItemEntity, amount: i32) {
-        if item.health <= 0 {
+        if self.destroyed(item) {
             return;
         }
         self.spilled.extend(item.hurt(amount).unwrap_or_default());
         self.events += 1;
+    }
+    /// Whether one of these hits emptied the item's health.
+    pub fn destroyed(&self, item: &ItemEntity) -> bool {
+        self.events > 0 && item.health <= 0
     }
 }
 

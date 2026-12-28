@@ -89,14 +89,10 @@ SAVED_CHUNK_LIMIT = 40
 SAVED_TOTAL_LIMIT = 100
 SAVED_SHAPE_LIMIT = 150
 SAVED_SHAPE_TOTAL_LIMIT = 600
-KNOWN_LOSS_UUID = (24576, 0, 0, 9)  # the sample scene's dropped book (tools/datafix_scene.py)
 ALL = ('1.12.2', '1.16.5', '1.17.1')
 OLDEST = ('1.12.2',)
-# name: (versions it applies to, what differs). `excuse_entity`, `excuse_block_entity` and `known_item` say
-# exactly when.
+# name: (versions it applies to, what differs). `excuse_entity` and `excuse_block_entity` say exactly when.
 KNOWN = {
-    'lost book': (('1.16.5', '1.17.1'), 'Horizon removes the dropped written book saved with Health 0 at '
-                  '(28.5, 100, 25.5) once the world ticks (item_hurt.rs looks like the cause); vanilla keeps it'),
     'blank skull': (OLDEST, 'Horizon adds a blank skull block entity to piston_head'),
     'blank piston': (OLDEST, 'Horizon adds a blank piston block entity to moving_piston'),
     'numeric item': (OLDEST, 'Horizon keeps numeric-id item records inside nested shulker boxes unconverted; '
@@ -347,14 +343,6 @@ def saved_entities(world, items):
                 twice.append((out[uuid][0], out[uuid][1]))
             out[uuid] = (kind, (int(position[0] // 16), int(position[2] // 16)), position, entity(data))
     return out, twice
-
-
-def known_item(version, uuid, saved, original):
-    """The one dropped item Horizon is known to lose."""
-    kind, _, position, data = saved
-    return (version in KNOWN['lost book'][0] and kind == 'item' and uuid == KNOWN_LOSS_UUID
-            and original.get('Health') == 0 and data.get('Item', {}).get('id') == 'minecraft:written_book'
-            and max(abs(p - q) for p, q in zip(position, (28.5, 100.0, 25.5))) <= 0.5)
 
 
 def excuse(version, seen, name, when):
@@ -645,9 +633,6 @@ def compare(version, vanilla_world, other_world, source, old, loaded):
             entity_count += a[0] != 'item'
             item_count += a[0] == 'item'
         if a is None or b is None:
-            if b is None and known_item(version, uuid, a, originals.get(uuid, {})):
-                seen['lost book'] += 1
-                continue
             failures['entities'].append(f'chunk {(a or b)[1]}: {(a or b)[0]} at {tuple(round(p, 1) for p in (a or b)[2])} '
                                         f'only in {"vanilla" if a else "Horizon"}')
             continue
@@ -675,8 +660,6 @@ def report(version, failures, facts, issues):
     for name, count in issues.items():
         if count:
             state = f'KNOWN ISSUE (not failing), {count}'
-        elif name == 'lost book':  # this harness freezes its servers, so its own runs never show it
-            state = 'KNOWN ISSUE not seen (it needs a ticking world)'
         else:
             state = 'KNOWN ISSUE fixed, 0'
         print(f'{version}: {state}: {KNOWN[name][1]}')

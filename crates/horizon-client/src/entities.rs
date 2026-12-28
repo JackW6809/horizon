@@ -3746,6 +3746,33 @@ fn dropped_item(at: Vec3, stack: ItemStack) -> ItemEntity {
 #[cfg(test)]
 mod fire_environment_tests {
     use super::*;
+    /// `ItemEntity.tick` never reads `health`: an item saved with `Health` 0 stays until
+    /// `hurtServer` hits it, and that hit discards it.
+    #[test]
+    fn an_item_saved_without_health_lives_until_something_hurts_it() {
+        let Some(v) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let (assets, render, facts) = (&v.assets, &v.render, &v.facts);
+        let mut world = World::test_scene(assets, render, 3).unwrap();
+        let mut item = dropped_item(
+            Vec3::new(20.5, 4.0, 20.5),
+            ItemStack::new("minecraft:written_book", 1),
+        );
+        item.health = 0;
+        let can_hurt = |_: &ItemStack, _: &str| true;
+        assert!(item.environment_tick(&world, facts, &can_hurt, false).alive);
+        world
+            .set(
+                20,
+                4,
+                20,
+                assets.registry.default_state("minecraft:fire").unwrap(),
+            )
+            .unwrap();
+        assert!(!item.environment_tick(&world, facts, &can_hurt, false).alive);
+    }
+
     #[test]
     #[ignore = "daily"]
     fn ordinary_items_burn_but_native_netherite_resists_lava() {
