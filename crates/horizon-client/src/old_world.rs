@@ -239,13 +239,13 @@ impl OldWorld for SavedOldWorld {
         }
         // Once its noise biomes are made they are never sampled again.
         let kept = self.save.saved_noise_biomes(x, z, &self.biomes);
-        let kept = kept.filter(|(.., status)| *status >= ChunkStatus::NoiseBiomes);
-        let kept = kept.and_then(|(layout, sections, _)| {
-            let (min, height) = (layout.min_y(), layout.height());
+        let kept = kept.filter(|kept| kept.status >= ChunkStatus::NoiseBiomes);
+        let kept = kept.and_then(|kept| {
+            let (min, height) = (kept.layout.min_y(), kept.layout.height());
             let mut noise = BiomeChunk::new(ChunkPos::new(x, z), min, height, BiomeId(0)).ok()?;
             noise
                 .fill(min, min + height - 1, |[qx, qy, qz]| {
-                    let section = &sections[(qy - (min >> 2)) as usize / 4];
+                    let section = &kept.sections[(qy - (min >> 2)) as usize / 4];
                     let at = (qy & 3) << 4 | (qz & 3) << 2 | (qx & 3);
                     let id = section.get(at as usize) as u16;
                     Ok::<_, ()>(self.client_to_generator_biome(id))
@@ -276,10 +276,11 @@ impl OldWorld for SavedOldWorld {
         if !self.is_old(x, z) {
             return None;
         }
-        let (_, sections, status) = self.save.saved_noise_biomes(x, z, &self.biomes)?;
-        (status < ChunkStatus::NoiseBiomes).then(|| {
+        let saved = self.save.saved_noise_biomes(x, z, &self.biomes)?;
+        (saved.upgrading && saved.status < ChunkStatus::NoiseBiomes).then(|| {
             let known = |id: u32| self.data.biome_id(&self.biomes.get(id as u16).name);
-            sections
+            saved
+                .sections
                 .iter()
                 .map(|section| std::array::from_fn(|i| known(section.get(i))))
                 .collect()

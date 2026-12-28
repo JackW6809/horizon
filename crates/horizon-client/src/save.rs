@@ -2709,6 +2709,17 @@ pub fn encode_proto(
     }
     root
 }
+/// The noise biomes in a chunk's record ([`SaveDir::saved_noise_biomes`]).
+pub(crate) struct SavedNoiseBiomes {
+    pub layout: ColumnLayout,
+    /// One container per section of the level.
+    pub sections: Vec<PalettedContainer>,
+    /// The status the record is at.
+    pub status: ChunkStatus,
+    /// `ChunkAccess.isUpgrading`. Vanilla samples the biomes of any other chunk again when it
+    /// has yet to reach `noise_biomes`, whatever it saved.
+    pub upgrading: bool,
+}
 /// The `noise_biomes` of a record's sections, one container per section of the level.
 fn noise_biomes(
     tag: &Tag,
@@ -5228,18 +5239,23 @@ impl SaveDir {
     pub(crate) fn trusted_fluid_load(&self) -> bool {
         self.trusted_fluid_load
     }
-    /// The noise biomes a chunk's record still carries (`ProtoChunk.getNoiseBiomeChunk`), one
-    /// container per section of the level, and the status the record is at.
+    /// The noise biomes a chunk's record still carries (`ProtoChunk.getNoiseBiomeChunk`).
     pub(crate) fn saved_noise_biomes(
         &self,
         x: i32,
         z: i32,
         biomes: &Biomes,
-    ) -> Option<(ColumnLayout, Vec<PalettedContainer>, ChunkStatus)> {
+    ) -> Option<SavedNoiseBiomes> {
         let root = self.read_record("region", x, z)?;
         let status = ChunkStatus::parse(&record_status(&root.tag)?).ok()?;
         let layout = self.shape.column();
-        Some((layout, noise_biomes(&root.tag, biomes, layout)?, status))
+        Some(SavedNoiseBiomes {
+            layout,
+            sections: noise_biomes(&root.tag, biomes, layout)?,
+            status,
+            upgrading: (root.tag.get("retrogen"))
+                .is_some_and(|data| BelowZeroRetrogen::from_nbt(data).is_ok()),
+        })
     }
     /// A proto chunk saved before it became final (`decode_proto`).
     pub fn load_proto(

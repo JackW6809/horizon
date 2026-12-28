@@ -457,11 +457,12 @@ fn saved_world(
     )
     .expect("terrain");
     let folder = tempfile::tempdir().expect("folder");
-    let save = Arc::new(SaveDir::new(folder.path().into(), shape));
+    // Where the datafixer reads the dimension from.
+    let region = folder.path().join("dimensions/minecraft/overworld/region");
+    let save = Arc::new(SaveDir::new(region.parent().unwrap().into(), shape));
     let _ = save.tables.set(Arc::new(SaveTables::new(assets)));
-    std::fs::create_dir_all(folder.path().join("region")).expect("folder");
-    let mut region =
-        RegionFile::open_writable(folder.path().join("region/r.0.0.mca"), true).expect("region");
+    std::fs::create_dir_all(&region).expect("folder");
+    let mut region = RegionFile::open_writable(region.join("r.0.0.mca"), true).expect("region");
     region
         .write(
             ChunkPos::new(0, 0),
@@ -791,6 +792,55 @@ fn a_restored_upgrade_keeps_its_structures_and_ends_at_its_target() {
             }
         }
         kept(&save, &generator, chunk);
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn an_old_chunk_without_blocks_gets_new_biomes() {
+    let resources = resources();
+    // As 1.16.5 saved a chunk with only its biomes chosen: mushroom fields, here.
+    let level = Tag::compound([
+        ("xPos", Tag::Int(0)),
+        ("zPos", Tag::Int(0)),
+        ("Status", Tag::String("biomes".into())),
+        ("Biomes", Tag::IntArray(vec![14; 1024])),
+        ("Sections", Tag::List(Vec::new())),
+    ]);
+    let record = NamedTag {
+        name: Default::default(),
+        tag: Tag::compound([("DataVersion", Tag::Int(2586)), ("Level", level)]),
+    };
+    let generate = |saved: bool| {
+        let (folder, save, generator) = saved_world(&record, &resources);
+        if saved {
+            let kept = save.saved_noise_biomes(0, 0, &resources.biomes);
+            assert!(kept.is_some(), "no biomes in the upgraded record");
+        } else {
+            let region = folder.path().join("dimensions/minecraft/overworld/region");
+            std::fs::remove_file(region.join("r.0.0.mca")).expect("no save");
+        }
+        let old = crate::old_world::SavedOldWorld::new(
+            save,
+            resources.assets.clone(),
+            resources.biomes.clone(),
+            generator.inner.generator_data().clone(),
+        );
+        generator.inner.set_old_world(Arc::new(old));
+        let mut worker = generator.worker();
+        let mut around: [Proto; 9] = std::array::from_fn(|i| {
+            generator.proto(&mut worker, i as i32 % 3 - 1, i as i32 / 3 - 1)
+        });
+        generator.decorate(&mut worker, &mut around);
+        let [_, _, _, _, center, ..] = around;
+        generator.finish(center)
+    };
+    let (chunk, fresh) = (generate(true), generate(false));
+    for y in -64..320 {
+        for (x, z) in (0..16).flat_map(|x| (0..16).map(move |z| (x, z))) {
+            let name = |chunk: &Chunk| resources.biomes.get(chunk.biome(x, y, z)).name.clone();
+            assert_eq!(name(&chunk), name(&fresh), "at {x} {y} {z}");
+        }
     }
 }
 

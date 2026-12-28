@@ -418,7 +418,8 @@ pub trait OldWorld: Send + Sync {
     /// generator would make there), which its neighbours' surfaces read.
     fn old_biomes(&self, x: i32, z: i32) -> Option<Arc<super::biome_chunk::BiomeChunk<BiomeId>>>;
     /// The noise biomes saved in an old chunk whose upgrade has yet to sample those below y 0,
-    /// by section; `None` for one the generator doesn't know.
+    /// by section; `None` for one the generator doesn't know. A chunk with no upgrade to do
+    /// keeps none.
     fn upgrading_biomes(&self, _x: i32, _z: i32) -> Option<Vec<[Option<BiomeId>; 64]>> {
         None
     }
