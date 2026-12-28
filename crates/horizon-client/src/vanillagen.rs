@@ -1912,7 +1912,10 @@ impl ChunkGenerator for VanillaTerrain {
         }
         // `fresh` is what gets the chunk saved; only the mobs are left out while upgrading.
         out.fresh = true;
-        out.no_original_mobs = chunk.terrain.is_upgrading();
+        // An upgrade that ends with the light is over by then (`ProtoChunk.updateRetroGenStatus`).
+        out.no_original_mobs = (chunk.terrain.below_zero_retrogen()).is_some_and(|data| {
+            data.next_status(horizon_world::chunk_status::ChunkStatus::Light) < data.target_status()
+        });
         out
     }
 }

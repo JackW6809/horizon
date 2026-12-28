@@ -750,6 +750,12 @@ fn a_restored_upgrade_keeps_its_structures_and_ends_at_its_target() {
             &["minecraft:biomes", "minecraft:initialize_light"][..],
             true,
         ),
+        // One that ends with its light, still to come.
+        (
+            "minecraft:light",
+            &["minecraft:biomes", "minecraft:light"][..],
+            true,
+        ),
         // Only its biomes to bake, and its features still to come.
         ("minecraft:terrain", &["minecraft:biomes"][..], false),
     ] {
