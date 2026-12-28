@@ -3805,6 +3805,15 @@ fn resolve_poi(
     };
     Ok(Some(Record::Tag(Arc::new(tag))))
 }
+/// Whether a record did not read because its bytes are bad. Vanilla makes such a chunk
+/// again (`ChunkMap.handleChunkLoadFailure`) and saves over it.
+fn is_damaged(error: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind::{InvalidData, InvalidInput, UnexpectedEof};
+    error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+        matches!(e.kind(), InvalidData | InvalidInput | UnexpectedEof)
+            && !e.to_string().ends_with("limit exceeded")
+    })
+}
 fn read_region_record(
     root: &Path,
     cache: &RegionCache,
@@ -3817,7 +3826,7 @@ fn read_region_record(
         return backend.read_tag(folder, x, z);
     }
     read_region_file(root, cache, folder, x, z, |record| {
-        record.nbt(Limits::saved())
+        record.nbt(Limits::chunks())
     })
 }
 
@@ -4086,6 +4095,8 @@ pub struct SaveDir {
     block_entities: Arc<block_entity_cache::BlockEntityCache>,
     /// Chunks whose entity record is damaged and not copied yet ([`damaged_entities`]).
     damaged_entities: Arc<damaged_entities::Marks>,
+    /// Chunks whose saved record did not read, though it may be whole ([`Self::keep_unread`]).
+    unread: Mutex<HashSet<(i32, i32)>>,
     /// Chunks whose entity record this folder knows holds entities. An empty
     /// save writes no record, and a delete of a record that was never written
     /// changes nothing, so [`Self::write_entities`] queues a delete only for a
@@ -4371,6 +4382,7 @@ impl SaveDir {
             section_palettes: section_nbt::new_budget(),
             block_entities: Arc::default(),
             damaged_entities: Default::default(),
+            unread: Default::default(),
             entity_records: Default::default(),
             entity_edits: Default::default(),
             together: Default::default(),
@@ -4797,7 +4809,7 @@ impl SaveDir {
         let mut root = None;
         if written && self.backend.is_none() {
             let read = read_region_file(&self.root, &self.regions, "region", x, z, |record| {
-                record.nbt_entries(Limits::saved(), &["DataVersion", "structures"])
+                record.nbt_entries(Limits::chunks(), &["DataVersion", "structures"])
             });
             root = match read {
                 // Not saved: nothing for `raw_chunk` to look up again.
@@ -4869,7 +4881,29 @@ impl SaveDir {
             })
             .map_err(|e| {
                 self.report_read_failure(folder, x, z, &e);
+                if !is_damaged(e.as_ref()) {
+                    self.keep_unread(folder, x, z);
+                }
             })
+    }
+    /// A saved chunk that did not read for a reason other than damaged data (the system did
+    /// not give it, it is past Horizon's limits, or its upgrade failed) may well be whole.
+    /// Whatever stands in for it this session is not written over it.
+    fn keep_unread(&self, folder: &str, x: i32, z: i32) {
+        if self.backend.is_none() && Folder::of(folder) == Folder::Region {
+            self.unread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((x, z));
+        }
+    }
+    /// The chunk at `x, z` loaded after all, as the column a player gets: what is saved from
+    /// now on has what was in it. Any other read leaves a stand-in loaded, so does not count.
+    fn read_after_all(&self, x: i32, z: i32) {
+        self.unread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(x, z));
     }
     fn intern_record_fluids(&self, folder: &str, root: &NamedTag) {
         if self.trusted_fluid_load && folder == "region" {
@@ -4890,6 +4924,7 @@ impl SaveDir {
             Ok(()) => Ok(Some(record)),
             Err(e) => {
                 self.report_read_failure(folder, x, z, &e);
+                self.keep_unread(folder, x, z);
                 Err(())
             }
         }
@@ -4928,7 +4963,7 @@ impl SaveDir {
         registry: &BlockRegistry,
         biomes: &Biomes,
     ) -> Result<Option<Chunk>> {
-        let mut root = record.nbt(Limits::saved())?;
+        let mut root = record.nbt(Limits::chunks())?;
         self.intern_record_fluids("region", &root);
         self.upgrade_record(Folder::Region, &mut root)?;
         Ok(self.decode_full_chunk(&root, registry, biomes))
@@ -9119,6 +9154,7 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
             .tables
             .get_or_init(|| Arc::new(SaveTables::new(&self.registry)));
         let mut chunk = self.save.load(x, z, self.registry.registry, &self.biomes)?;
+        self.save.read_after_all(x, z);
         for s in &mut chunk.sections {
             Arc::make_mut(s).compact();
         }
@@ -9178,6 +9214,7 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
             .and_then(|saved| self.inner.resume_proto(worker, saved))
             .unwrap_or_else(|| self.inner.proto(worker, x, z));
         if let Some(saved) = saved {
+            self.save.read_after_all(x, z);
             self.inner.restore_proto(&mut proto, saved);
         }
         proto
@@ -9352,6 +9389,8 @@ fn effect_details(e: &crate::effects::SavedEffect) -> Vec<(&'static str, Tag)> {
 mod backend_tests;
 #[cfg(test)]
 mod cross_file_tests;
+#[cfg(test)]
+mod large_chunk_tests;
 #[cfg(test)]
 mod tests;
 

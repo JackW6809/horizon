@@ -284,7 +284,7 @@ pub fn compress_records_with_pool(
     let compress = move |record: &Record| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             record.ensure_saveable()?;
-            record.with_bytes(Limits::saved(), |bytes| {
+            record.with_bytes(Limits::chunks(), |bytes| {
                 ChunkRecord::from_bytes(bytes, compression, timestamp)
             })
         }))

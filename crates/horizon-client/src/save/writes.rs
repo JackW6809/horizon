@@ -254,6 +254,10 @@ impl SaveDir {
         if fence.is_some_and(|abandoned| abandoned.load(Ordering::Acquire)) {
             return Err(WriteFenced.into());
         }
+        let (mut records, mut poi) = (records, poi);
+        if folder == Folder::Region {
+            self.hold_back_unread(&mut records, &mut poi);
+        }
         let wait = wait.into();
         let barrier = || match wait {
             Wait::Async => Ok(()),
@@ -289,6 +293,38 @@ impl SaveDir {
             Ok(())
         } else {
             Err(errors.join("; ").into())
+        }
+    }
+    /// Takes out the chunks that would go over a record that did not read
+    /// ([`Self::keep_unread`]), with their POI. A deletion goes through.
+    fn hold_back_unread(
+        &self,
+        records: &mut Vec<((i32, i32), Record, Option<PersistCallback>)>,
+        poi: &mut Vec<Record>,
+    ) {
+        let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
+        if unread.is_empty() {
+            return;
+        }
+        let mut snapshots = std::mem::take(poi).into_iter();
+        let mut kept = Vec::new();
+        records.retain(|((x, z), record, _)| {
+            let snapshot = snapshots.next();
+            if record.deletes() {
+                unread.remove(&(*x, *z));
+            }
+            let keep = !unread.contains(&(*x, *z));
+            if keep {
+                poi.extend(snapshot);
+            } else {
+                kept.push((*x, *z));
+            }
+            keep
+        });
+        drop(unread);
+        for (x, z) in kept {
+            let why = "its saved record did not read and is kept";
+            crate::chunk_io::report_save_failure(&self.root, x, z, &why);
         }
     }
     #[cfg(test)]

@@ -1011,7 +1011,7 @@ impl<'a> Output<'a> {
                     let tag = load(pos)?.export(context);
                     writer.write(
                         pos,
-                        &ChunkRecord::from_nbt(&tag, Compression::Zlib, 0, Limits::saved())?,
+                        &ChunkRecord::from_nbt(&tag, Compression::Zlib, 0, Limits::chunks())?,
                     )?;
                     progress(1);
                 }

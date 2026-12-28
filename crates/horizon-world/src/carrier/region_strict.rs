@@ -24,7 +24,7 @@ const SECTOR: u64 = 4096;
 const HEADER: usize = 8192;
 /// The most an external `.mcc` stream may hold, as the region writer
 /// caps it.
-const MAX_COMPRESSED: usize = 64 * 1024 * 1024;
+const MAX_COMPRESSED: usize = 1 << 30;
 
 /// Why a strictly read chunk did not read. `Missing` is a well-formed
 /// region without the chunk; every other variant is damage.
@@ -143,10 +143,10 @@ pub fn read_chunk(directory: &Path, chunk: ChunkPos) -> Result<Option<NamedTag>,
         data
     };
     let raw = compression
-        .decode(&compressed, MAX_COMPRESSED)
+        .decode(&compressed, Limits::chunks().max_bytes)
         .map_err(|e| Strict::Undecodable(e.to_string()))?;
     let (root, used) =
-        nbt::read_named(&raw, Limits::saved()).map_err(|e| Strict::Undecodable(e.to_string()))?;
+        nbt::read_named(&raw, Limits::chunks()).map_err(|e| Strict::Undecodable(e.to_string()))?;
     if used != raw.len() {
         return Err(Strict::Undecodable("bytes follow the chunk root".into()));
     }
