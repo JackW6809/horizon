@@ -15,8 +15,9 @@
 //! [`DecorationOrder`] replays that scheduler for a player standing still,
 //! with every asynchronous step finishing at once: player tickets in rings of
 //! Chebyshev distance, each ring in the iteration order of the fastutil hash
-//! set that queues them (`PlayerTicketTracker.toUpdate`, at the 8192-slot
-//! capacity a single player's area gives it), at most four in flight; each
+//! map that collects them (`PlayerTicketTracker.toUpdateFromLevel`: 8192
+//! slots around one player, more once a jump has queued two areas at once),
+//! at most four in flight; each
 //! ticket raises the levels around it, a chunk at level 33 or less gets a
 //! FULL task that decorates its 3x3 square, one at level 34 an
 //! INITIALIZE_LIGHT task that decorates itself; tasks run by level, then in
@@ -38,6 +39,11 @@ pub struct DecorationOrder {
     /// streamer schedules decoration: a fast hasher, not SipHash.
     rank: FxHashMap<(i32, i32), u64>,
     next: u64,
+    /// The chunk the player was ranked around last, if a player was there.
+    player: Option<(i32, i32)>,
+    /// Slots of `PlayerTicketTracker.toUpdateFromLevel`, once above
+    /// [`TICKET_SET_CAPACITY`]. It is only ever `clear`ed, so it never shrinks.
+    ticket_capacity: u64,
 }
 
 impl DecorationOrder {
@@ -57,7 +63,13 @@ impl DecorationOrder {
         radius: i32,
         decorated: impl Fn(i32, i32) -> bool,
     ) {
-        for (x, z) in vanilla_order(center, radius) {
+        let player = (radius >= 0).then_some(center);
+        if let (Some(old), Some(new)) = (self.player, player) {
+            self.ticket_capacity = grown_capacity(self.ticket_capacity, changed_chunks(old, new));
+        }
+        self.player = player;
+        let capacity = self.ticket_capacity.max(TICKET_SET_CAPACITY);
+        for (x, z) in order_with(center, radius, capacity) {
             if !decorated(x, z) {
                 self.rank.insert((x, z), self.next);
                 self.next += 1;
@@ -126,8 +138,10 @@ impl DecorationOrder {
 
 /// `ThrottlingChunkTaskDispatcher`'s limit for player loading tickets.
 const TICKETS_IN_FLIGHT: usize = 4;
-/// Capacity of `PlayerTicketTracker.toUpdate` around one player.
+/// Slots of `PlayerTicketTracker.toUpdateFromLevel` around one player.
 const TICKET_SET_CAPACITY: u64 = 8192;
+/// `PlayerTicketTracker`'s reach, whatever the view distance.
+const TRACKED: i32 = 32;
 /// `ChunkLevel.byStatus(ENTITY_TICKING)`, the player loading ticket's level.
 const TICKET_LEVEL: i32 = 31;
 /// The highest level that gets a FULL task, and the INITIALIZE_LIGHT level.
@@ -142,8 +156,48 @@ fn ticket_hash(x: i32, z: i32) -> u64 {
     h ^ (h >> 16)
 }
 
+/// The chunks whose tracked player distance a move from `old` to `new`
+/// changes: `DistanceManager` takes the player out and puts it back before the
+/// tracker runs, so these are the entries of one batch of `toUpdateFromLevel`.
+fn changed_chunks(old: (i32, i32), new: (i32, i32)) -> u64 {
+    if old == new {
+        return 0;
+    }
+    let level = |x: i32, z: i32, p: (i32, i32)| {
+        x.abs_diff(p.0).max(z.abs_diff(p.1)).min(TRACKED as u32 + 1)
+    };
+    let mut changed = 0;
+    for (around, other) in [(new, None), (old, Some(new))] {
+        for dx in -TRACKED..=TRACKED {
+            for dz in -TRACKED..=TRACKED {
+                let (x, z) = (around.0 + dx, around.1 + dz);
+                // The second square counts only what the first did not cover.
+                if other.is_none_or(|p| level(x, z, p) > TRACKED as u32) {
+                    changed += u64::from(level(x, z, old) != level(x, z, new));
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// The slots of a fastutil open hash map (load factor 0.75) of `capacity` slots
+/// (at least [`TICKET_SET_CAPACITY`]) after holding `entries`.
+fn grown_capacity(capacity: u64, entries: u64) -> u64 {
+    let mut slots = capacity.max(TICKET_SET_CAPACITY);
+    while entries > slots / 4 * 3 {
+        slots *= 2;
+    }
+    slots
+}
+
 /// The chunks decorated around a player at `center`, in vanilla's order.
 pub fn vanilla_order(center: (i32, i32), radius: i32) -> Vec<(i32, i32)> {
+    order_with(center, radius, TICKET_SET_CAPACITY)
+}
+
+/// [`vanilla_order`] with `capacity` slots in the ticket map.
+fn order_with(center: (i32, i32), radius: i32, capacity: u64) -> Vec<(i32, i32)> {
     use std::cmp::Reverse;
     // A fastutil open hash set iterates its slots from the last to the first;
     // equal keys keep the x-outer, z-inner order a stable sort gives them,
@@ -156,7 +210,7 @@ pub fn vanilla_order(center: (i32, i32), radius: i32) -> Vec<(i32, i32)> {
             (
                 (
                     (x - center.0).abs().max((z - center.1).abs()),
-                    Reverse(ticket_hash(x, z) & (TICKET_SET_CAPACITY - 1)),
+                    Reverse(ticket_hash(x, z) & (capacity - 1)),
                     i as u32,
                 ),
                 (x, z),
@@ -484,6 +538,28 @@ mod tests {
         let last = *order.ordered().last().unwrap();
         assert!(order.blocked(last.0, last.1, |_, _| true));
         assert!(!order.blocked(last.0, last.1, |_, _| false));
+    }
+
+    /// Seed 1234, view distance 8: the player spawns in chunk -33,4 and is
+    /// teleported to -73,-27, which queues 7566 chunks at once, more than the
+    /// ticket map holds in 8192 slots. Each pair is in the order three vanilla
+    /// runs (JFR `minecraft.ChunkGeneration`) decorated it; 8192 slots give
+    /// the reverse.
+    #[test]
+    fn a_long_jump_grows_the_ticket_map_as_vanilla() {
+        let mut order = DecorationOrder::default();
+        order.reassign((-33, 4), 8, |_, _| false);
+        let spawn: std::collections::HashSet<_> = order.ordered().into_iter().collect();
+        order.reassign((-73, -27), 8, |x, z| spawn.contains(&(x, z)));
+        let rank = |(dx, dz): (i32, i32)| order.rank(-73 + dx, -27 + dz).unwrap();
+        for (first, then) in [
+            ((-2, 0), (0, 2)),
+            ((-1, 2), (1, 2)),
+            ((0, -2), (2, 0)),
+            ((-3, 1), (-1, 3)),
+        ] {
+            assert!(rank(first) < rank(then), "{first:?} before {then:?}");
+        }
     }
 
     #[test]
