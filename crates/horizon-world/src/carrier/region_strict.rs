@@ -123,12 +123,19 @@ pub fn read_chunk(directory: &Path, chunk: ChunkPos) -> Result<Option<NamedTag>,
         // The stub says nothing about the stream's size; the external file
         // must exist and hold at most what the writer caps.
         let external = directory.join(format!("c.{}.{}.mcc", chunk.x, chunk.z));
+        let external = fs::File::open(&external).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => Strict::ExternalMissing,
+            _ => Strict::Io(error.to_string()),
+        })?;
+        // Refused by its size, before any of it is read into memory.
+        if external
+            .metadata()
+            .is_ok_and(|meta| meta.len() > MAX_COMPRESSED as u64)
+        {
+            return Err(Strict::TruncatedPayload);
+        }
         let mut data = Vec::new();
-        fs::File::open(&external)
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::NotFound => Strict::ExternalMissing,
-                _ => Strict::Io(error.to_string()),
-            })?
+        external
             .take((MAX_COMPRESSED + 1) as u64)
             .read_to_end(&mut data)
             .map_err(|e| Strict::Io(e.to_string()))?;
