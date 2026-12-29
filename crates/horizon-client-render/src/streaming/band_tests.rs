@@ -497,7 +497,7 @@ fn a_region_loads_a_chunk_at_once_while_its_jump_is_not_counted() {
     (region.center, region.radius) = ((1000, 0), 3);
     region.move_players([(1, Some((1000, 0)))].into_iter());
     let _ = region.update(&mut world);
-    assert!(!region.decoration_order.settled());
+    assert!(!region.decoration_order.settled(&region.alias));
     assert!(region.load_full_chunk(&mut world, (1000, 0)));
     // Outside the view, or it could be ready already.
     let mut step = PumpColumn::Progress;

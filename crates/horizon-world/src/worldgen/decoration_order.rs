@@ -30,6 +30,7 @@
 //! overlap), so a chunk may be decorated as soon as no lower-ranked chunk
 //! within two of it is still waiting: [`DecorationOrder::blocked`]. Chunks
 //! further apart still decorate in parallel.
+use horizon_core::chunk_alias::LevelAlias;
 use horizon_core::fast_hash::FxHashMap;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -118,13 +119,20 @@ impl PlayerTickets {
         grown_capacity(slots, changed_chunks(&self.counted, now, slots / 4 * 3))
     }
 
-    /// The slots to rank the area around `center` with, which the moves of `batch` led to. A
-    /// teleport's end is loaded, and so ranked, before its tickets arrive: with the slots expected
-    /// then, until they do.
-    fn slots_for(&self, center: (i32, i32), batch: u64) -> u64 {
-        match self.arrived.get(&center) {
-            Some(&arrived) => self.slots_after(batch.max(arrived)),
-            None if self.players.values().any(|player| player.at == center) => {
+    /// The slots to rank the area around `center`, a stored chunk, with, which the moves of `batch`
+    /// led to. A teleport's end is loaded, and so ranked, before its tickets arrive: with the slots
+    /// expected then, until they do. Players are where they walked, which can be an alias.
+    fn slots_for(&self, center: (i32, i32), batch: u64, alias: &LevelAlias) -> u64 {
+        let is_center = |chunk: (i32, i32)| alias.chunk(chunk.0, chunk.1) == center;
+        let arrived = if alias.is_some() {
+            let there = self.arrived.iter().filter(|(chunk, _)| is_center(**chunk));
+            there.map(|(_, &batch)| batch).max()
+        } else {
+            self.arrived.get(&center).copied()
+        };
+        match arrived {
+            Some(arrived) => self.slots_after(batch.max(arrived)),
+            None if self.players.values().any(|player| is_center(player.at)) => {
                 self.expected.max(TICKET_SET_CAPACITY)
             }
             None => self.slots_after(batch),
@@ -144,7 +152,7 @@ impl DecorationOrder {
         self.rank.get(&(x, z)).copied()
     }
 
-    /// Rank the chunks a player at `center` with view distance `radius`
+    /// Rank the chunks a player at `center` (its stored chunk by `alias`) with view distance `radius`
     /// gets decorated, in the order vanilla decorates them, after every chunk
     /// ranked before; `decorated` ones are skipped. Ranked chunks that are
     /// still undecorated are ranked again, as vanilla re-sorts queued tickets
@@ -153,6 +161,7 @@ impl DecorationOrder {
         &mut self,
         center: (i32, i32),
         radius: i32,
+        alias: &LevelAlias,
         decorated: impl Fn(i32, i32) -> bool,
     ) {
         // The same area again: for the moves that led to it, not for those since.
@@ -160,7 +169,7 @@ impl DecorationOrder {
         let again = again.filter(|r| (r.center, r.radius) == (center, radius));
         let batch = again.map_or(self.batch, |ranked| ranked.batch);
         let tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
-        let slots = tickets.slots_for(center, batch);
+        let slots = tickets.slots_for(center, batch, alias);
         drop(tickets);
         self.ranked = Some(Ranked {
             center,
@@ -229,20 +238,20 @@ impl DecorationOrder {
     /// Whether the last [`Self::reassign`] used another size than the ticket map had after the moves
     /// that led to it, as it can before they are counted or a teleport is confirmed: the same area
     /// is then to be ranked again. Other moves leave queued tickets as they are.
-    pub fn outgrown(&self) -> bool {
+    pub fn outgrown(&self, alias: &LevelAlias) -> bool {
         let tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
-        self.ranked
-            .as_ref()
-            .is_some_and(|ranked| ranked.slots != tickets.slots_for(ranked.center, ranked.batch))
+        self.ranked.as_ref().is_some_and(|ranked| {
+            ranked.slots != tickets.slots_for(ranked.center, ranked.batch, alias)
+        })
     }
 
     /// Whether the last [`Self::reassign`] stands: the moves that led to it are counted, and the
     /// ticket map had the size it used. Chunks decorated sooner could come out of vanilla's order.
-    pub fn settled(&self) -> bool {
+    pub fn settled(&self, alias: &LevelAlias) -> bool {
         let tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
         self.ranked.as_ref().is_none_or(|ranked| {
             ranked.batch <= tickets.batches
-                && ranked.slots == tickets.slots_for(ranked.center, ranked.batch)
+                && ranked.slots == tickets.slots_for(ranked.center, ranked.batch, alias)
         })
     }
 
@@ -573,6 +582,7 @@ pub fn forced_order(x0: i32, z0: i32, x1: i32, z1: i32) -> Vec<(i32, i32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use horizon_core::chunk_alias::{ChunkAlias, RepeatX};
     use std::collections::HashMap;
 
     /// Seed 8675309's geodes in chunks (-26, -1) and (14, -20) run into the
@@ -745,7 +755,7 @@ mod tests {
     #[test]
     fn blocked_by_lower_ranks_within_two() {
         let mut order = DecorationOrder::default();
-        order.reassign((0, 0), 2, |_, _| false);
+        order.reassign((0, 0), 2, &LevelAlias::NONE, |_, _| false);
         let first = order.ordered()[0];
         assert!(!order.blocked(first.0, first.1, |_, _| true));
         let last = *order.ordered().last().unwrap();
@@ -762,10 +772,12 @@ mod tests {
     fn a_long_jump_grows_the_ticket_map_as_vanilla() {
         let mut order = DecorationOrder::default();
         order.count_moves([(1, Some((-33, 4)))].into_iter(), |_| false);
-        order.reassign((-33, 4), 8, |_, _| false);
+        order.reassign((-33, 4), 8, &LevelAlias::NONE, |_, _| false);
         let spawn: std::collections::HashSet<_> = order.ordered().into_iter().collect();
         order.count_moves([(1, Some((-73, -27)))].into_iter(), |_| false);
-        order.reassign((-73, -27), 8, |x, z| spawn.contains(&(x, z)));
+        order.reassign((-73, -27), 8, &LevelAlias::NONE, |x, z| {
+            spawn.contains(&(x, z))
+        });
         let rank = |(dx, dz): (i32, i32)| order.rank(-73 + dx, -27 + dz).unwrap();
         for (first, then) in [
             ((-2, 0), (0, 2)),
@@ -790,7 +802,7 @@ mod tests {
                 [(1, Some(PlayerChunks { at, tickets }))].into_iter(),
                 |_| false,
             );
-            order.reassign(at, 8, |_, _| false);
+            order.reassign(at, 8, &LevelAlias::NONE, |_, _| false);
             // Vanilla's order at `to` after this jump; 8192 slots reverse the pair.
             let rank = |dx, dz| order.rank(to.0 + dx, to.1 + dz);
             (order.ticket_slots(), rank(-2, 0) < rank(0, 2))
@@ -800,7 +812,7 @@ mod tests {
         assert_eq!(tick(from, from).0, 8192);
         assert_eq!(tick(to, from), (8192, true));
         assert_eq!(tick(to, to), (16_384, true));
-        assert!(order.settled());
+        assert!(order.settled(&LevelAlias::NONE));
     }
 
     /// What counts for a teleport's end is the map once its own tickets arrive there, whatever was
@@ -809,10 +821,32 @@ mod tests {
     #[test]
     fn a_confirmed_teleport_is_ranked_again_if_it_found_another_size() {
         // Each player's chunk and the end of their teleport, the first one's being ranked.
-        for (first, second, expected, found) in [
-            (((0, 0), (1020, 0)), ((1000, 0), (0, 0)), 8192, 16_384),
-            (((0, 0), (20, 0)), ((1000, 0), (2000, 0)), 32_768, 8192),
+        for (first, second, expected, found, aliased) in [
+            (
+                ((0, 0), (1020, 0)),
+                ((1000, 0), (0, 0)),
+                8192,
+                16_384,
+                false,
+            ),
+            (
+                ((-2048, 0), (-1028, 0)),
+                ((-1048, 0), (-2048, 0)),
+                8192,
+                16_384,
+                true,
+            ),
+            (
+                ((0, 0), (20, 0)),
+                ((1000, 0), (2000, 0)),
+                32_768,
+                8192,
+                false,
+            ),
         ] {
+            let repeat = aliased.then(|| Arc::new(RepeatX(1024)) as Arc<dyn ChunkAlias>);
+            let alias = &LevelAlias::new(repeat);
+            let center = alias.chunk(first.1.0, first.1.1);
             let mut order = DecorationOrder::default();
             let count = |order: &mut DecorationOrder, first, second: Option<PlayerChunks>| {
                 order.count_moves([(1, Some(first)), (2, second)].into_iter(), |_| false);
@@ -822,16 +856,16 @@ mod tests {
             count(&mut order, first.0.into(), Some(second.0.into()));
             assert_eq!(order.ticket_slots(), 8192);
             count(&mut order, on_the_way(first), Some(on_the_way(second)));
-            order.reassign(first.1, 8, |_, _| false);
+            order.reassign(center, 8, alias, |_, _| false);
             let slots = |order: &DecorationOrder| order.ranked.as_ref().unwrap().slots;
-            assert_eq!((slots(&order), order.settled()), (expected, true));
+            assert_eq!((slots(&order), order.settled(alias)), (expected, true));
             count(&mut order, first.1.into(), Some(on_the_way(second)));
-            assert_eq!((order.ticket_slots(), order.outgrown()), (found, true));
-            order.reassign(first.1, 8, |_, _| false);
-            assert_eq!((slots(&order), order.settled()), (found, true));
+            assert_eq!((order.ticket_slots(), order.outgrown(alias)), (found, true));
+            order.reassign(center, 8, alias, |_, _| false);
+            assert_eq!((slots(&order), order.settled(alias)), (found, true));
             // The other's confirmation comes too late to matter here.
             count(&mut order, first.1.into(), Some(second.1.into()));
-            assert_eq!((slots(&order), order.settled()), (found, true));
+            assert_eq!((slots(&order), order.settled(alias)), (found, true));
         }
     }
 
@@ -848,10 +882,13 @@ mod tests {
                 }
                 for (part, chunk) in moves {
                     parts[part].move_players([(part as u32, Some(chunk))].into_iter());
-                    parts[part].reassign(chunk, 8, |_, _| false);
+                    parts[part].reassign(chunk, 8, &LevelAlias::NONE, |_, _| false);
                 }
                 level.count_moves(NOBODY, |_| false);
-                (level.ticket_slots(), [0, 1].map(|p| parts[p].outgrown()))
+                (
+                    level.ticket_slots(),
+                    [0, 1].map(|p| parts[p].outgrown(&LevelAlias::NONE)),
+                )
             };
             // One after the other, so that joining does not grow the map either.
             level.count_moves([(0, Some((0, 0)))].into_iter(), |_| false);
@@ -877,9 +914,9 @@ mod tests {
     #[test]
     fn decorated_chunks_keep_their_place() {
         let mut order = DecorationOrder::default();
-        order.reassign((0, 0), 1, |_, _| false);
+        order.reassign((0, 0), 1, &LevelAlias::NONE, |_, _| false);
         let before = order.rank(0, 0);
-        order.reassign((10, 0), 1, |x, _| x < 5);
+        order.reassign((10, 0), 1, &LevelAlias::NONE, |x, _| x < 5);
         assert_eq!(order.rank(0, 0), before);
         assert!(order.rank(10, 0) > order.rank(2, 2));
     }
@@ -887,7 +924,7 @@ mod tests {
     #[test]
     fn shrink_to_fit_releases_excess_rank_capacity() {
         let mut order = DecorationOrder::default();
-        order.reassign((0, 0), 20, |_, _| false);
+        order.reassign((0, 0), 20, &LevelAlias::NONE, |_, _| false);
         let cap_before = order.rank.capacity();
         assert!(cap_before >= 1600);
         order.retain(|x, z| x.abs() <= 2 && z.abs() <= 2);

@@ -3751,11 +3751,13 @@ impl Streaming {
         // overlap (see `DecorationOrder`).
         let workers = self.workers;
         let area = Some((self.center, self.radius));
-        if self.decorates && (self.order_area != area || self.decoration_order.outgrown()) {
+        if self.decorates
+            && (self.order_area != area || self.decoration_order.outgrown(&self.alias))
+        {
             let (decorated, chunks) = (&self.decorated, &world.chunks);
             // The render distance is the server view distance in singleplayer.
             self.decoration_order
-                .reassign(self.center, self.radius, |x, z| {
+                .reassign(self.center, self.radius, &self.alias, |x, z| {
                     decorated.contains(&(x, z)) || chunks.contains_key(&(x, z))
                 });
             self.order_area = area;
@@ -3777,7 +3779,7 @@ impl Streaming {
         if self.decorates
             && self.decorating < workers * 2 * scale
             && !self.protos.is_empty()
-            && (self.pumping || self.decoration_order.settled())
+            && (self.pumping || self.decoration_order.settled(&self.alias))
         {
             // A wanted chunk holds back higher-ranked ones only if it can be
             // decorated: its 3x3 neighbourhood is (or will be) generated as
@@ -6411,11 +6413,11 @@ mod tests {
         let empty_protos: FxHashMap<(i32, i32), Option<Proto>> = Default::default();
         let mut order = DecorationOrder::default();
         // Speculative or pre-teleport ranks around (0, 0).
-        order.reassign((0, 0), 4, |_, _| false);
+        order.reassign((0, 0), 4, &LevelAlias::NONE, |_, _| false);
 
         // Centre moves far away to (-33, 4); (0, 0) jobs still in flight are
         // dropped on arrival, so retain must not preserve their stale ranks.
-        order.reassign((-33, 4), 4, |_, _| false);
+        order.reassign((-33, 4), 4, &LevelAlias::NONE, |_, _| false);
         let spawn_ranges = Ranges {
             center: (-33, 4),
             radius: 4,
@@ -6577,7 +6579,9 @@ mod tests {
             w.into_iter().map(|w| (w.2, w.3)).collect::<Vec<_>>()
         };
         let ranked = |order: &mut DecorationOrder| {
-            order.reassign((0, 0), 6, |x, z| (x + z).rem_euclid(5) == 0);
+            order.reassign((0, 0), 6, &LevelAlias::NONE, |x, z| {
+                (x + z).rem_euclid(5) == 0
+            });
         };
         let (mut fast, mut full) = (DecorationOrder::default(), DecorationOrder::default());
         ranked(&mut fast);
@@ -10791,7 +10795,7 @@ mod reload_tests {
         streaming.failed.clear();
         streaming
             .decoration_order
-            .reassign((0, 0), 16, |_, _| false);
+            .reassign((0, 0), 16, &LevelAlias::NONE, |_, _| false);
         streaming.decoration_order.retain(|_, _| false);
 
         let plan_cap = streaming.generation_scan.plan.capacity();

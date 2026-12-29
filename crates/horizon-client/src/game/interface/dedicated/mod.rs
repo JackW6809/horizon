@@ -5380,6 +5380,49 @@ mod tests {
         });
     }
 
+    /// Players sent out of a level after its turn and back before its next one never left it, though
+    /// it is not ticked meanwhile: the two areas around them do not count as gone.
+    #[test]
+    #[ignore = "daily"]
+    fn players_back_before_a_levels_turn_do_not_grow_its_ticket_map() {
+        use crate::game::{Dim, server_travel::LevelTeleport};
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let place = |game: &mut crate::game::Game<'_>, conn, dimension: &str, x| {
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                hub.update_guest(conn, |guest| {
+                    guest.position[0] = x;
+                    guest.dimension = dimension.into();
+                })
+                .unwrap();
+            };
+            let tick = |game: &mut crate::game::Game<'_>| {
+                game.tick_server(false).unwrap();
+                game.enter_level(Dim::Nether).unwrap();
+                game.streaming.ticket_slots()
+            };
+            // One after the other, so that joining does not grow the map.
+            for (conn, x) in [(12, 8.0), (13, 16_008.0)] {
+                place(game, conn, "minecraft:the_nether", x);
+                assert_eq!(tick(game), 8192);
+            }
+            for (conn, x) in [(12, 8.0), (13, 16_008.0)] {
+                place(game, conn, "minecraft:overworld", x);
+                game.level_teleports.push(LevelTeleport {
+                    conn,
+                    dim: Dim::Nether,
+                    from: None,
+                    at: [x, 70.0, 8.0],
+                    rotation: None,
+                    vehicle: None,
+                    hurt: None,
+                });
+            }
+            assert_eq!(tick(game), 8192, "sent back in the Overworld's turn");
+            assert!(game.level_has_players(Dim::Nether));
+            assert_eq!(tick(game), 8192);
+        });
+    }
+
     /// Take the two guests out of the server's game as a region does. What is returned holds them.
     fn lend_both_guests(game: &mut crate::game::Game<'_>) -> impl Sized + use<> {
         game.lan.as_ref().unwrap().hub.publish_roster();
