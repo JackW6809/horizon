@@ -63,6 +63,7 @@ use horizon_core::{
     ticks::{SavedTick, TickPriority, TickTypeId},
 };
 use horizon_mod_runtime::attachments::{ATTACHMENTS_KEY, attachment_compound};
+use horizon_world::retrogen::BelowZeroRetrogen;
 use horizon_world::worldgen::blending::BlendingData;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -2289,6 +2290,28 @@ fn biome_upgrade(tag: &Tag) -> Option<&Tag> {
     }
 }
 
+/// Whether an upgrade rewound a chunk to its noise biomes and reruns neither its terrain nor its
+/// features. Nothing then makes its block biomes, so they are baked as it is read. Horizon's own
+/// records are at `terrain` or later and hold them.
+fn only_biomes_to_bake(tag: &Tag) -> bool {
+    tag.get("status")
+        .and_then(|status| ChunkStatus::from_nbt(status).ok())
+        == Some(ChunkStatus::NoiseBiomes)
+        && tag
+            .get("retrogen")
+            .and_then(|data| BelowZeroRetrogen::from_nbt(data).ok())
+            .is_some_and(|data| {
+                data.reruns(ChunkStatus::Biomes)
+                    && !data.reruns(ChunkStatus::Terrain)
+                    && !data.reruns(ChunkStatus::Features)
+            })
+}
+
+/// The status the record is at, whatever its upgrade is bound for.
+fn record_status(tag: &Tag) -> Option<String> {
+    text(tag.get("status").or_else(|| tag.get("Status")))
+}
+
 fn chunk_status(tag: &Tag) -> Option<String> {
     text(
         biome_upgrade(tag)
@@ -2688,9 +2711,64 @@ pub fn encode_proto(
     }
     root
 }
+/// The noise biomes in a chunk's record ([`SaveDir::saved_noise_biomes`]).
+pub(crate) struct SavedNoiseBiomes {
+    pub layout: ColumnLayout,
+    /// One container per section of the level.
+    pub sections: Vec<PalettedContainer>,
+    /// The status the record is at.
+    pub status: ChunkStatus,
+    /// `ChunkAccess.isUpgrading`. Vanilla samples the biomes of any other chunk again when it
+    /// has yet to reach `noise_biomes`, whatever it saved.
+    pub upgrading: bool,
+}
+/// The `noise_biomes` of a record's sections, one container per section of the level.
+fn noise_biomes(
+    tag: &Tag,
+    biomes: &Biomes,
+    layout: ColumnLayout,
+) -> Option<Vec<PalettedContainer>> {
+    let Some(Tag::List(sections)) = tag.get("sections") else {
+        return None;
+    };
+    if !sections.iter().any(|s| s.get("noise_biomes").is_some()) {
+        return None;
+    }
+    let mut values = vec![PalettedContainer::new(BIOME_STRATEGY, 0); layout.sections()];
+    for section in sections {
+        if let Some(y) = number(section.get("Y"))
+            && let Some(si) = layout.section_index(y as i32 * 16)
+            && let Some(container) = section
+                .get("noise_biomes")
+                .and_then(|b| biome_palette(b, biomes, false))
+        {
+            values[si] = container;
+        }
+    }
+    Some(values)
+}
+/// Whether a record's sections hold any block but air.
+fn holds_saved_blocks(tag: &Tag, registry: &BlockRegistry, layout: ColumnLayout) -> bool {
+    let Some(Tag::List(sections)) = tag.get("sections") else {
+        return false;
+    };
+    let air = registry.default_state("minecraft:air");
+    sections.iter().any(|section| {
+        number(section.get("Y"))
+            .and_then(|y| layout.section_index(y as i32 * 16))
+            .is_some()
+            && matches!(
+                section.get("block_states").and_then(|s| s.get("palette")),
+                Some(Tag::List(palette)) if palette
+                    .iter()
+                    .any(|p| registry.saved_state_id(p).is_some_and(|id| Some(id) != air))
+            )
+    })
+}
 /// A proto chunk generation can resume: `terrain` (written to by a
 /// neighbour's decoration) up to `spawn`. Earlier statuses hold nothing that
-/// generating the chunk again doesn't reproduce.
+/// generating the chunk again doesn't reproduce, but for a chunk from before the world reached
+/// below y 0: the upgrade leaves it its blocks under an earlier status, with a `retrogen`.
 pub fn decode_proto(
     root: &NamedTag,
     registry: &BlockRegistry,
@@ -2699,35 +2777,43 @@ pub fn decode_proto(
     layout: ColumnLayout,
 ) -> Option<SavedProto> {
     let status = ChunkStatus::parse(&chunk_status(&root.tag)?).ok()?;
-    if !(ChunkStatus::Terrain..ChunkStatus::Full).contains(&status) {
+    let retrogen = root
+        .tag
+        .get("retrogen")
+        .filter(|_| biome_upgrade(&root.tag).is_none())
+        .map(BelowZeroRetrogen::from_nbt);
+    let resumable = (ChunkStatus::Terrain..ChunkStatus::Full).contains(&status);
+    let holds_blocks = match &retrogen {
+        Some(Ok(data)) => data.target_status() >= ChunkStatus::Terrain,
+        Some(Err(_)) => true,
+        None => false,
+    };
+    if status >= ChunkStatus::Full || !(resumable || holds_blocks) {
         return None;
     }
     let mut column = decode_column(root, registry, biomes, tables, layout)?;
     column.block_entities.clear();
-    let noise_biomes = root.tag.get("sections").and_then(|tag| {
-        let Tag::List(sections) = tag else {
-            return None;
-        };
-        if !sections.iter().any(|s| s.get("noise_biomes").is_some()) {
-            return None;
-        }
-        let mut values = vec![PalettedContainer::new(BIOME_STRATEGY, 0); layout.sections()];
-        for section in sections {
-            let Some(y) = number(section.get("Y")) else {
-                continue;
-            };
-            let Some(si) = layout.section_index(y as i32 * 16) else {
-                continue;
-            };
-            if let Some(container) = section
-                .get("noise_biomes")
-                .and_then(|b| biome_palette(b, biomes, false))
-            {
-                values[si] = container;
+    let retrogen = match retrogen {
+        Some(Ok(data)) => Some(data),
+        // Unreadable upgrade data over saved blocks: upgrade them rather than lose them.
+        Some(Err(error)) if !resumable => {
+            if !holds_saved_blocks(&root.tag, registry, layout) {
+                return None;
             }
+            log::warn!(
+                "Horizon: chunk {} {} keeps its blocks despite unreadable retrogen: {error}",
+                column.x,
+                column.z
+            );
+            BelowZeroRetrogen::new(ChunkStatus::Spawn, Vec::new()).ok()
         }
-        Some(values)
-    });
+        _ => None,
+    };
+    let terrain_pending = status < ChunkStatus::Terrain
+        && retrogen
+            .as_ref()
+            .is_some_and(|data| data.reruns(ChunkStatus::Terrain));
+    let noise_biomes = noise_biomes(&root.tag, biomes, layout);
     let base = number(root.tag.get("yPos")).map_or(column.min_y(), |y| y as i32 * 16);
     if let Some(Tag::List(sections)) = root.tag.get("PostProcessing") {
         for (si, marks) in sections.iter().enumerate() {
@@ -2752,15 +2838,17 @@ pub fn decode_proto(
     };
     Some(SavedProto {
         column,
-        decorated: status >= ChunkStatus::Features,
+        // `RetroGen.getNextStatus` passes over the statuses it does not list: an old chunk
+        // that already had its features does not get them twice.
+        decorated: status >= ChunkStatus::Features
+            || retrogen.as_ref().is_some_and(|data| {
+                data.target_status() >= ChunkStatus::Features && !data.reruns(ChunkStatus::Features)
+            }),
         block_entities: list("block_entities"),
         entities: list("entities"),
         noise_biomes,
-        retrogen: root
-            .tag
-            .get("retrogen")
-            .filter(|_| biome_upgrade(&root.tag).is_none())
-            .and_then(|tag| horizon_world::retrogen::BelowZeroRetrogen::from_nbt(tag).ok()),
+        retrogen,
+        terrain_pending,
     })
 }
 
@@ -4959,7 +5047,7 @@ impl SaveDir {
     }
     /// The chunks of a region file that an older version generated, as
     /// `IOWorker.createOldDataForRegion` finds them (bit `x + z * 32`): saved
-    /// before DataVersion 4997, or with `blending_data`.
+    /// before DataVersion 5122, or with `blending_data`.
     pub fn old_chunk_bits(&self, rx: i32, rz: i32) -> [u64; 16] {
         let mut bits = [0u64; 16];
         let present: Vec<ChunkPos> = match &self.backend {
@@ -5329,7 +5417,7 @@ impl SaveDir {
     /// Complete datafix 5116 without regenerating player-edited terrain. Read only
     /// the neighbours' palettes, never recursively load or generate a chunk.
     fn bake_upgraded_biomes(&self, tag: &Tag, chunk: &mut Chunk, biomes: &Biomes) {
-        if biome_upgrade(tag).is_none() {
+        if !only_biomes_to_bake(tag) {
             return;
         }
         let seed = self
@@ -5512,6 +5600,28 @@ impl SaveDir {
     /// Whether fluid tank names from loaded block entities should be interned.
     pub(crate) fn trusted_fluid_load(&self) -> bool {
         self.trusted_fluid_load
+    }
+    /// The noise biomes a chunk's record still carries (`ProtoChunk.getNoiseBiomeChunk`).
+    pub(crate) fn saved_noise_biomes(
+        &self,
+        x: i32,
+        z: i32,
+        registry: &BlockRegistry,
+        biomes: &Biomes,
+    ) -> Option<SavedNoiseBiomes> {
+        let root = self.read_record("region", x, z)?;
+        let status = ChunkStatus::parse(&record_status(&root.tag)?).ok()?;
+        let layout = self.shape.column();
+        Some(SavedNoiseBiomes {
+            layout,
+            sections: noise_biomes(&root.tag, biomes, layout)?,
+            status,
+            // `decode_proto` upgrades saved blocks even when it cannot read the retrogen.
+            upgrading: (root.tag.get("retrogen")).is_some_and(|data| {
+                BelowZeroRetrogen::from_nbt(data).is_ok()
+                    || holds_saved_blocks(&root.tag, registry, layout)
+            }),
+        })
     }
     /// A proto chunk saved before it became final (`decode_proto`).
     pub fn load_proto(
@@ -9822,14 +9932,13 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
     }
 }
 
-/// `IOWorker.createOldDataForRegion`'s test of one record: saved before DataVersion 4997, or
-/// with `blending_data`.
+/// `IOWorker.isOldChunk`: saved before DataVersion 5122, or with `blending_data`.
 fn record_is_old(root: &NamedTag) -> bool {
     let before_blending = match root.tag.get("DataVersion") {
-        Some(Tag::Int(version)) => *version < 4997,
+        Some(Tag::Int(version)) => *version < 5122,
         _ => true,
     };
-    before_blending || root.tag.get("blending_data").is_some()
+    before_blending || matches!(root.tag.get("blending_data"), Some(Tag::Compound(_)))
 }
 
 /// `MobEffectInstance.Details` read under its effect's `id`, the
