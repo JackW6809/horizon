@@ -2745,6 +2745,24 @@ fn noise_biomes(
     }
     Some(values)
 }
+/// Whether a record's sections hold any block but air.
+fn holds_saved_blocks(tag: &Tag, registry: &BlockRegistry, layout: ColumnLayout) -> bool {
+    let Some(Tag::List(sections)) = tag.get("sections") else {
+        return false;
+    };
+    let air = registry.default_state("minecraft:air");
+    sections.iter().any(|section| {
+        number(section.get("Y"))
+            .and_then(|y| layout.section_index(y as i32 * 16))
+            .is_some()
+            && matches!(
+                section.get("block_states").and_then(|s| s.get("palette")),
+                Some(Tag::List(palette)) if palette
+                    .iter()
+                    .any(|p| registry.saved_state_id(p).is_some_and(|id| Some(id) != air))
+            )
+    })
+}
 /// A proto chunk generation can resume: `terrain` (written to by a
 /// neighbour's decoration) up to `spawn`. Earlier statuses hold nothing that
 /// generating the chunk again doesn't reproduce, but for a chunk from before the world reached
@@ -2777,12 +2795,7 @@ pub fn decode_proto(
         Some(Ok(data)) => Some(data),
         // Unreadable upgrade data over saved blocks: upgrade them rather than lose them.
         Some(Err(error)) if !resumable => {
-            let air = registry.default_state("minecraft:air")?.0;
-            if !column
-                .sections
-                .iter()
-                .any(|s| s.blocks.maybe_has(|state| state != air))
-            {
+            if !holds_saved_blocks(&root.tag, registry, layout) {
                 return None;
             }
             log::warn!(
@@ -5244,6 +5257,7 @@ impl SaveDir {
         &self,
         x: i32,
         z: i32,
+        registry: &BlockRegistry,
         biomes: &Biomes,
     ) -> Option<SavedNoiseBiomes> {
         let root = self.read_record("region", x, z)?;
@@ -5253,8 +5267,11 @@ impl SaveDir {
             layout,
             sections: noise_biomes(&root.tag, biomes, layout)?,
             status,
-            upgrading: (root.tag.get("retrogen"))
-                .is_some_and(|data| BelowZeroRetrogen::from_nbt(data).is_ok()),
+            // `decode_proto` upgrades saved blocks even when it cannot read the retrogen.
+            upgrading: (root.tag.get("retrogen")).is_some_and(|data| {
+                BelowZeroRetrogen::from_nbt(data).is_ok()
+                    || holds_saved_blocks(&root.tag, registry, layout)
+            }),
         })
     }
     /// A proto chunk saved before it became final (`decode_proto`).

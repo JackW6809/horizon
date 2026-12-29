@@ -820,7 +820,7 @@ fn an_old_chunk_without_blocks_gets_new_biomes() {
     let generate = |saved: bool| {
         let (folder, save, generator) = saved_world(&record, &resources);
         if saved {
-            let kept = save.saved_noise_biomes(0, 0, &resources.biomes);
+            let kept = save.saved_noise_biomes(0, 0, resources.assets.registry, &resources.biomes);
             assert!(kept.is_some(), "no biomes in the upgraded record");
         } else {
             let region = folder.path().join("dimensions/minecraft/overworld/region");
@@ -847,6 +847,48 @@ fn an_old_chunk_without_blocks_gets_new_biomes() {
             let name = |chunk: &Chunk| resources.biomes.get(chunk.biome(x, y, z)).name.clone();
             assert_eq!(name(&chunk), name(&fresh), "at {x} {y} {z}");
         }
+    }
+}
+
+/// The chunk and the new land beside it read the same biomes: both take it for an upgrading one
+/// or neither does, also when its retrogen is unreadable.
+#[test]
+#[ignore = "daily"]
+fn an_unreadable_retrogen_upgrades_only_saved_blocks() {
+    let resources = resources();
+    let (registry, biomes) = (resources.assets.registry, &resources.biomes);
+    let shape = crate::chunk::LevelShape::OVERWORLD;
+    for (blocks, retrogen, upgrading) in [
+        (true, Some(Tag::Compound(Default::default())), true),
+        (false, Some(Tag::Compound(Default::default())), false),
+        (true, None, false),
+    ] {
+        let mut record = old_record(registry, biomes, shape);
+        let Tag::Compound(root) = &mut record.tag else {
+            panic!("a compound");
+        };
+        root.remove(&"retrogen".into());
+        if let Some(retrogen) = retrogen {
+            root.insert("retrogen".into(), retrogen);
+        }
+        let Some(Tag::List(sections)) = root.get_mut(&"sections".into()) else {
+            panic!("sections");
+        };
+        for section in sections {
+            let Tag::Compound(section) = section else {
+                panic!("a section");
+            };
+            let palette = Tag::List(vec![Tag::String("minecraft:mushroom_fields".into())]);
+            section.insert("noise_biomes".into(), Tag::compound([("palette", palette)]));
+            if !blocks {
+                section.remove(&"block_states".into());
+            }
+        }
+        let (_folder, save, _) = saved_world(&record, &resources);
+        let proto = save.load_proto(0, 0, registry, biomes);
+        assert_eq!(proto.is_some_and(|p| p.retrogen.is_some()), upgrading);
+        let saved = save.saved_noise_biomes(0, 0, registry, biomes);
+        assert_eq!(saved.expect("noise biomes").upgrading, upgrading);
     }
 }
 

@@ -238,7 +238,9 @@ impl OldWorld for SavedOldWorld {
             return found.clone();
         }
         // Once its noise biomes are made they are never sampled again.
-        let kept = self.save.saved_noise_biomes(x, z, &self.biomes);
+        let kept = self
+            .save
+            .saved_noise_biomes(x, z, self.assets.registry, &self.biomes);
         let kept = kept.filter(|kept| kept.status >= ChunkStatus::NoiseBiomes);
         let kept = kept.and_then(|kept| {
             let (min, height) = (kept.layout.min_y(), kept.layout.height());
@@ -276,7 +278,9 @@ impl OldWorld for SavedOldWorld {
         if !self.is_old(x, z) {
             return None;
         }
-        let saved = self.save.saved_noise_biomes(x, z, &self.biomes)?;
+        let saved = self
+            .save
+            .saved_noise_biomes(x, z, self.assets.registry, &self.biomes)?;
         (saved.upgrading && saved.status < ChunkStatus::NoiseBiomes).then(|| {
             let known = |id: u32| self.data.biome_id(&self.biomes.get(id as u16).name);
             saved
