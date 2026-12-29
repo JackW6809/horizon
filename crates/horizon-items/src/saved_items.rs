@@ -6,6 +6,7 @@
 use horizon_client_core::registries::Registries;
 use horizon_core::identifier::Identifier;
 use horizon_core::nbt::{Compound, Tag};
+use horizon_world::datafix::dynamic::{as_number, namespaced_eq};
 
 /// An id `registry` holds. Deliberately unlike vanilla, which leaves out any id
 /// it does not have: one in another namespace than `minecraft` counts as known,
@@ -74,54 +75,77 @@ pub fn drop_undecodable(record: &mut Tag, registry: &Registries) -> bool {
     changed
 }
 
+/// The value of component `key`, which a patch can name without its namespace.
+fn component<'a>(components: &'a mut Compound, key: &str) -> Option<&'a mut Tag> {
+    components
+        .iter_mut()
+        .find(|(id, _)| namespaced_eq(&id.to_string_lossy(), key))
+        .map(|(_, value)| value)
+}
+
+/// Removes component `key` if its value, a compound, is not `decodable`. True when it did.
+fn remove_unless(components: &mut Compound, key: &str, decodable: impl Fn(&Tag) -> bool) -> bool {
+    let before = components.len();
+    components.retain(|id, value| {
+        !matches!(value, Tag::Compound(_))
+            || !namespaced_eq(&id.to_string_lossy(), key)
+            || decodable(value)
+    });
+    components.len() != before
+}
+
+/// `Codec.string(0, 32)`.
+fn book_title(title: &Tag) -> bool {
+    matches!(title, Tag::String(title) if title.to_string_lossy().encode_utf16().count() <= 32)
+}
+
 /// One saved stack and the stacks its components hold.
 fn stack(tag: &mut Tag, registry: &Registries) -> bool {
     let Tag::Compound(stack_fields) = tag else {
         return false;
     };
-    let item = match stack_fields.get(&"id".into()) {
-        Some(Tag::String(id)) => id.to_string_lossy(),
-        _ => return false,
-    };
+    if !matches!(stack_fields.get(&"id".into()), Some(Tag::String(_))) {
+        return false;
+    }
     let Some(Tag::Compound(components)) = stack_fields.get_mut(&"components".into()) else {
         return false;
     };
     let mut changed = false;
     for key in ["minecraft:enchantments", "minecraft:stored_enchantments"] {
-        // A `levels` wrapper is the form before 1.21.5, which the item reader still takes.
-        let Some(Tag::Compound(levels)) = components.get_mut(&key.into()) else {
+        let Some(Tag::Compound(levels)) = component(components, key) else {
             continue;
         };
-        if matches!(levels.get(&"levels".into()), Some(Tag::Compound(_))) {
-            continue;
-        }
+        // A `levels` wrapper is the form before 1.21.5, which the item reader still takes.
+        let levels = if matches!(levels.get(&"levels".into()), Some(Tag::Compound(_))) {
+            let Some(Tag::Compound(inner)) = levels.get_mut(&"levels".into()) else {
+                continue;
+            };
+            inner
+        } else {
+            levels
+        };
+        // An emptied map stays: whether it equals the item's prototype, which a mod can change,
+        // is for `clean_stack` to say.
         let before = levels.len();
-        levels.retain(|id, _| known(&id.to_string_lossy(), registry, "minecraft:enchantment"));
-        if levels.len() != before {
-            changed = true;
-            // An emptied map that equals the item's prototype leaves the patch.
-            if levels.is_empty()
-                && (key == "minecraft:enchantments" || item == "minecraft:enchanted_book")
-            {
-                components.remove(&key.into());
-            }
-        }
+        levels.retain(|id, level| {
+            known(&id.to_string_lossy(), registry, "minecraft:enchantment")
+                && as_number(level).is_some_and(|level| (1..=255).contains(&level.int_value()))
+        });
+        changed |= levels.len() != before;
     }
     // `TypedEntityData.codec(EntityType.CODEC)`: no registered `id`, no component.
-    if let Some(Tag::Compound(data)) = components.get(&"minecraft:entity_data".into())
-        && !matches!(data.get(&"id".into()), Some(Tag::String(id))
+    changed |= remove_unless(components, "minecraft:entity_data", |data| {
+        matches!(data.get("id"), Some(Tag::String(id))
             if known(&id.to_string_lossy(), registry, "minecraft:entity_type"))
-    {
-        components.remove(&"minecraft:entity_data".into());
-        changed = true;
-    }
-    // `WrittenBookContent.CODEC`: `title` and `author` are required.
-    if let Some(Tag::Compound(book)) = components.get(&"minecraft:written_book_content".into())
-        && !(book.contains_key(&"title".into()) && book.contains_key(&"author".into()))
-    {
-        components.remove(&"minecraft:written_book_content".into());
-        changed = true;
-    }
+    });
+    // `WrittenBookContent.CODEC`: `title` and `author` are required. A bad value in an optional
+    // field leaves the rest.
+    changed |= remove_unless(components, "minecraft:written_book_content", |book| {
+        matches!(book.get("author"), Some(Tag::String(_)))
+            && book
+                .get("title")
+                .is_some_and(|title| book_title(title) || title.get("raw").is_some_and(book_title))
+    });
     changed |= nested(components, registry);
     if changed && components.is_empty() {
         stack_fields.remove(&"components".into());
@@ -131,7 +155,7 @@ fn stack(tag: &mut Tag, registry: &Registries) -> bool {
 
 fn nested(components: &mut Compound, registry: &Registries) -> bool {
     let mut changed = false;
-    if let Some(Tag::List(entries)) = components.get_mut(&"minecraft:container".into()) {
+    if let Some(Tag::List(entries)) = component(components, "minecraft:container") {
         for entry in entries {
             if let Some(item) = entry.get_mut("item") {
                 changed |= stack(item, registry);
@@ -139,16 +163,16 @@ fn nested(components: &mut Compound, registry: &Registries) -> bool {
         }
     }
     for key in ["minecraft:bundle_contents", "minecraft:charged_projectiles"] {
-        if let Some(Tag::List(items)) = components.get_mut(&key.into()) {
+        if let Some(Tag::List(items)) = component(components, key) {
             for item in items {
                 changed |= stack(item, registry);
             }
         }
     }
-    if let Some(item) = components.get_mut(&"minecraft:use_remainder".into()) {
+    if let Some(item) = component(components, "minecraft:use_remainder") {
         changed |= stack(item, registry);
     }
-    if let Some(Tag::Compound(sides)) = components.get_mut(&"minecraft:pot_decorations".into()) {
+    if let Some(Tag::Compound(sides)) = component(components, "minecraft:pot_decorations") {
         for item in sides.values_mut() {
             changed |= stack(item, registry);
         }
@@ -206,11 +230,11 @@ mod tests {
             "{id:'minecraft:enchanted_book',count:1,components:{'minecraft:stored_enchantments':\
              {'minecraft:mending':1}}}",
         );
-        // Nothing left: the empty map is the prototype's, so the patch drops it.
+        // Nothing left: the empty map stays an override until the item's prototype is at hand.
         check(
             "{id:'minecraft:diamond_sword',count:1,components:{'minecraft:enchantments':\
              {'minecraft:null':2}}}",
-            "{id:'minecraft:diamond_sword',count:1}",
+            "{id:'minecraft:diamond_sword',count:1,components:{'minecraft:enchantments':{}}}",
         );
         // Inside a shulker box.
         check(
@@ -218,8 +242,54 @@ mod tests {
              item:{id:'minecraft:bow',count:1,components:{'minecraft:enchantments':{'null':1}}}},\
              {slot:1,item:{id:'minecraft:stone',count:2}}]}}",
             "{id:'minecraft:shulker_box',count:1,components:{'minecraft:container':[{slot:0,\
-             item:{id:'minecraft:bow',count:1}},{slot:1,item:{id:'minecraft:stone',count:2}}]}}",
+             item:{id:'minecraft:bow',count:1,components:{'minecraft:enchantments':{}}}},{slot:1,item:{id:'minecraft:stone',count:2}}]}}",
         );
+    }
+
+    /// What vanilla 26.4.1 keeps of these through `TagValueInput.read` and `ItemStack.CODEC`.
+    #[test]
+    fn an_enchantment_level_out_of_range_leaves_its_siblings() {
+        for key in ["minecraft:enchantments", "minecraft:stored_enchantments"] {
+            let sword = |levels: &str| {
+                format!("{{id:'minecraft:diamond_sword',count:1,components:{{'{key}':{levels}}}}}")
+            };
+            for level in ["256", "0", "-1", "500", "'two'"] {
+                check(
+                    &sword(&format!(
+                        "{{'minecraft:mending':1,'minecraft:sharpness':{level}}}"
+                    )),
+                    &sword("{'minecraft:mending':1}"),
+                );
+            }
+            for level in ["1", "255", "3s"] {
+                let kept = sword(&format!("{{'minecraft:sharpness':{level}}}"));
+                check(&kept, &kept);
+            }
+        }
+    }
+
+    /// The forms the item reader takes besides vanilla's own.
+    #[test]
+    fn short_component_names_and_the_old_levels_wrapper_are_cleaned_too() {
+        for (levels, kept) in [
+            (
+                "{enchantments:{'null':1,sharpness:3}}",
+                "{enchantments:{sharpness:3}}",
+            ),
+            (
+                "{'minecraft:enchantments':{levels:{'null':1,'minecraft:sharpness':3}}}",
+                "{'minecraft:enchantments':{levels:{'minecraft:sharpness':3}}}",
+            ),
+            (
+                "{bundle_contents:[{id:'minecraft:bow',count:1,components:{entity_data:{id:'Bat'}}}]}",
+                "{bundle_contents:[{id:'minecraft:bow',count:1}]}",
+            ),
+        ] {
+            let item = |components: &str| {
+                format!("{{id:'minecraft:bundle',count:1,components:{components}}}")
+            };
+            check(&item(levels), &item(kept));
+        }
     }
 
     #[test]
@@ -255,7 +325,7 @@ mod tests {
         };
         let mut record = player(",components:{'minecraft:enchantments':{'null':1}}");
         assert!(drop_undecodable(&mut record, &registry()));
-        assert_eq!(record, player(""));
+        assert_eq!(record, player(",components:{'minecraft:enchantments':{}}"));
     }
 
     #[test]
@@ -268,5 +338,29 @@ mod tests {
         let signed = "{id:'minecraft:written_book',count:1,components:\
              {'minecraft:written_book_content':{title:{raw:''},author:''}}}";
         check(signed, signed);
+        let book = |content: &str| {
+            format!(
+                "{{id:'minecraft:written_book',count:1,components:\
+                 {{'minecraft:written_book_content':{content},'minecraft:custom_name':'x'}}}}"
+            )
+        };
+        let (fits, long) = ("a".repeat(32), "a".repeat(33));
+        for content in [
+            "{title:{raw:'abc'},author:3}".to_owned(),
+            "{title:3,author:'x'}".to_owned(),
+            "{title:{raw:3},author:'x'}".to_owned(),
+            format!("{{title:{{raw:'{long}'}},author:'x'}}"),
+        ] {
+            check(
+                &book(&content),
+                "{id:'minecraft:written_book',count:1,components:{'minecraft:custom_name':'x'}}",
+            );
+        }
+        for content in [
+            format!("{{title:{{raw:'{fits}'}},author:'x'}}"),
+            "{title:'abc',author:'x'}".to_owned(),
+        ] {
+            check(&book(&content), &book(&content));
+        }
     }
 }

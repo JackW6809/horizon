@@ -2560,8 +2560,7 @@ fn decode_after_sections(
         let saved_items = tables
             .and_then(SaveTables::saved_item_registry)
             .filter(|_| {
-                text(tag.get("Status"))
-                    .is_none_or(|status| matches!(&*status, "minecraft:full" | "full"))
+                chunk_status(tag).is_none_or(|status| matches!(&*status, "minecraft:full" | "full"))
             });
         for mut entry in entities.iter().cloned() {
             if let Some(registry) = &saved_items
@@ -5803,13 +5802,25 @@ impl SaveDir {
         match self.load_entities_from(x, z, Some(&mut chunk.entity_read), |data| {
             self.read_entity_data(x, z, data)
         }) {
-            Ok((trees, data)) if chunk.entity_read == crate::chunk::EntityRead::Ready => {
+            Ok((mut trees, data)) if chunk.entity_read == crate::chunk::EntityRead::Ready => {
+                self.decode_entity_items(&mut trees);
                 chunk.set_entity_data(data);
                 chunk.entities.extend(trees)
             }
             // Edits over a damaged record come from the admission read.
             Ok(_) => (),
             Err(_) => chunk.entity_read = crate::chunk::EntityRead::Unreadable,
+        }
+    }
+
+    /// The items of entities that load with their chunk, as `ItemStack.CODEC` reads them. A read
+    /// that only merges into the record leaves the items of entities nobody loaded as they are.
+    fn decode_entity_items(&self, trees: &mut [Tag]) {
+        let tables = self.tables.get();
+        if let Some(registry) = tables.and_then(|tables| tables.saved_item_registry()) {
+            for entity in trees {
+                drop_undecodable(entity, &registry);
+            }
         }
     }
 
@@ -5903,17 +5914,7 @@ impl SaveDir {
             drop(records);
             drop(state);
             drop(pending);
-            let mut list = list.unwrap_or_default();
-            if let Some(registry) = self
-                .tables
-                .get()
-                .and_then(|tables| tables.saved_item_registry())
-            {
-                for entity in &mut list {
-                    drop_undecodable(entity, &registry);
-                }
-            }
-            return Ok(together::with_edits(list, data, edits));
+            return Ok(together::with_edits(list.unwrap_or_default(), data, edits));
         }
     }
     /// Write `chunks` into their region files and wait until they are on disk. Returns how many
@@ -9823,7 +9824,8 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
                 .save
                 .load_entities_from(x, z, None, |data| self.save.read_entity_data(x, z, data))
             {
-                Ok((trees, data)) => {
+                Ok((mut trees, data)) => {
+                    self.save.decode_entity_items(&mut trees);
                     chunk.set_entity_data(data);
                     chunk.entities.extend(trees);
                     chunk.entity_read = EntityRead::Ready;

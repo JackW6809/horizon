@@ -880,23 +880,31 @@ fn a_full_chunks_block_entity_items_are_decoded_against_the_worlds_registry() {
             .get("Items")
             .cloned()
     };
-    let with_status = |status: &str| {
-        let mut saved = saved.clone();
-        let Tag::Compound(fields) = &mut saved.tag else {
-            unreachable!()
-        };
-        fields.insert("Status".into(), Tag::String(status.into()));
-        saved
-    };
-    assert_eq!(
-        items(&with_status("minecraft:full")),
-        Some(Tag::List(vec![read(DECODED_EGG)]))
-    );
+    assert_eq!(items(&saved), Some(Tag::List(vec![read(DECODED_EGG)])));
+
     // A proto chunk's block entities are saved again as they were.
-    assert_eq!(
-        items(&with_status("minecraft:noise")),
-        Some(Tag::List(vec![read(OLD_EGG)]))
+    let mut proto = saved.clone();
+    let Tag::Compound(fields) = &mut proto.tag else {
+        unreachable!()
+    };
+    fields.insert("status".into(), Tag::String("minecraft:features".into()));
+    let loaded = decode_proto(
+        &proto,
+        &registry,
+        &biomes,
+        Some(&tables),
+        ColumnLayout::VANILLA,
+    )
+    .expect("load proto chunk");
+    let again = encode_proto(
+        &loaded,
+        &registry,
+        &biomes,
+        Some(&tables),
+        LevelShape::OVERWORLD,
     );
+    let block_entities = |saved: &NamedTag| saved.tag.get("block_entities").cloned();
+    assert_eq!(block_entities(&again), block_entities(&proto));
 }
 
 #[test]
@@ -914,10 +922,16 @@ fn saved_entity_items_are_decoded_against_the_worlds_registry() {
     };
     save.save_entities_later(vec![((0, 0), vec![stand(OLD_EGG)])])
         .unwrap();
-    let loaded = save.load_entities(0, 0);
+    let mut chunk = Chunk::empty(0, 0);
+    save.read_chunk_entities(&mut chunk);
     assert_eq!(
-        loaded[0].get("equipment"),
+        chunk.entities[0].get("equipment"),
         stand(DECODED_EGG).get("equipment")
+    );
+    // A read that only merges into the record keeps what nobody loaded.
+    assert_eq!(
+        save.load_entities(0, 0)[0].get("equipment"),
+        stand(OLD_EGG).get("equipment")
     );
 }
 
