@@ -882,6 +882,24 @@ fn a_full_chunks_block_entity_items_are_decoded_against_the_worlds_registry() {
     };
     assert_eq!(items(&saved), Some(Tag::List(vec![read(DECODED_EGG)])));
 
+    // One without a position does not load, and is kept as saved.
+    let lost = read(&format!(r#"{{id:"minecraft:chest",Items:[{OLD_EGG}]}}"#));
+    let mut unplaced = saved.clone();
+    put(
+        &mut unplaced.tag,
+        "block_entities",
+        Tag::List(vec![lost.clone()]),
+    );
+    let loaded = decode_with(
+        &unplaced,
+        &registry,
+        &biomes,
+        Some(&tables),
+        ColumnLayout::VANILLA,
+    )
+    .expect("load chunk");
+    assert_eq!(loaded.saved.as_ref().unwrap().block_entities, [lost]);
+
     // A proto chunk's block entities are saved again as they were.
     let mut proto = saved.clone();
     let Tag::Compound(fields) = &mut proto.tag else {

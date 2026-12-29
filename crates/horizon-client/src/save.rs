@@ -2562,12 +2562,12 @@ fn decode_after_sections(
             .filter(|_| {
                 chunk_status(tag).is_none_or(|status| matches!(&*status, "minecraft:full" | "full"))
             });
-        for mut entry in entities.iter().cloned() {
-            if let Some(registry) = &saved_items
-                && !crate::entity_nbt::flag(&entry, "keepPacked")
-            {
-                drop_undecodable(&mut entry, registry);
-            }
+        for source in entities {
+            let mut entry = source.clone();
+            let cleaned = saved_items.as_ref().is_some_and(|registry| {
+                !crate::entity_nbt::flag(source, "keepPacked")
+                    && drop_undecodable(&mut entry, registry)
+            });
             if crate::block_entity_nbt::id(&entry).is_some_and(|id| id.starts_with("minecraft:")) {
                 // Check registry ids here. Other codecs can require
                 // dynamic world data beyond the chunk reader's tables.
@@ -2627,6 +2627,9 @@ fn decode_after_sections(
                     chunk.block_entities.push(be);
                 }
                 None => {
+                    if cleaned {
+                        entry = source.clone();
+                    }
                     // Kept as saved, but a hidden stack ID stays only in a ledger-on save.
                     if !horizon_core::provenance::in_disk_codec() {
                         strip_provenance(&mut entry);
