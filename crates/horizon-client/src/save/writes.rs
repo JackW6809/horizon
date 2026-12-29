@@ -295,8 +295,8 @@ impl SaveDir {
             Err(errors.join("; ").into())
         }
     }
-    /// Takes out the chunks that would go over a record that did not read
-    /// ([`Self::keep_unread`]), with their POI. A deletion goes through.
+    /// Takes out the stand-ins that would go over a record that did not read
+    /// ([`Self::loaded`]), with their POI. A deletion goes through.
     fn hold_back_unread(
         &self,
         records: &mut Vec<((i32, i32), Record, Option<PersistCallback>)>,
@@ -313,7 +313,9 @@ impl SaveDir {
             if record.deletes() {
                 unread.remove(&(*x, *z));
             }
-            let keep = !unread.contains(&(*x, *z));
+            // A chunk that was there before the failed read is the player's own.
+            let own = matches!(record, Record::Chunk(chunk, ..) if !chunk.stand_in);
+            let keep = own || !unread.contains(&(*x, *z));
             if keep {
                 poi.extend(snapshot);
             } else {

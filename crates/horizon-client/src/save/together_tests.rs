@@ -144,7 +144,11 @@ fn overtaken_read(fail: bool, edit: bool) {
             save.save_entities(vec![(key, vec![cart(1, 4)])]).unwrap();
         }
         save.flush().unwrap();
-        if fail { Err(()) } else { read }
+        if fail {
+            Err(Unread { whole: true })
+        } else {
+            read
+        }
     });
     let reopen = || SaveDir::new(level.clone(), crate::save::LevelShape::OVERWORLD);
     assert_eq!(reopen().load_entities(31, 0), [cart(1, 4)]);

@@ -88,11 +88,26 @@ fn a_chunk_past_32_mib_loads_saves_and_loads_again() {
     assert!(items[0] == item, "the chest's item changed");
 }
 
-/// A record the system would not give is not written over; damaged bytes are, as
+/// Makes an empty chunk where none loads.
+struct Empty;
+impl ChunkGenerator for Empty {
+    type Worker = ();
+    fn worker(&self) {}
+    fn proto(&self, _: &mut (), x: i32, z: i32) -> crate::streaming::Proto {
+        Box::new((x, z))
+    }
+    fn finish(&self, proto: crate::streaming::Proto) -> Chunk {
+        let (x, z) = *proto.downcast().unwrap();
+        Chunk::empty(x, z)
+    }
+}
+
+/// A record the system would not give is not written over by the chunk made in its place, but
+/// is by the chunk that was read from it before. Damaged bytes are written over, as
 /// `ChunkMap.handleChunkLoadFailure` makes such a chunk again.
 #[cfg(unix)]
 #[test]
-fn only_a_damaged_record_is_written_over() {
+fn a_stand_in_is_not_written_over_a_record_that_may_be_whole() {
     use std::os::unix::fs::PermissionsExt;
     let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES").map(PathBuf::from) else {
         return;
@@ -125,28 +140,52 @@ fn only_a_damaged_record_is_written_over() {
     drop(region);
     let written = fs::read(&external).unwrap();
 
-    let replace = |readable_again: bool| {
-        let save = SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
-        assert!(save.load(20, 20, assets.registry, &biomes).is_none());
-        if readable_again {
-            // Another reader gets it; the stand-in is still what is loaded.
-            fs::set_permissions(&external, fs::Permissions::from_mode(0o644)).unwrap();
-            assert!(save.load(20, 20, assets.registry, &biomes).is_some());
-        }
-        let generated = Arc::new(Chunk::empty(20, 20));
-        save.save(&[generated], assets.registry, &biomes).unwrap();
+    let mode = |mode| fs::set_permissions(&external, fs::Permissions::from_mode(mode)).unwrap();
+    let (assets, biomes) = (Arc::new(assets), Arc::new(biomes));
+    let open = || Persistent {
+        inner: Arc::new(Empty),
+        save: Arc::new(SaveDir::new(dir.path().into(), LevelShape::OVERWORLD)),
+        registry: assets.clone(),
+        biomes: biomes.clone(),
     };
-    fs::set_permissions(&external, fs::Permissions::from_mode(0o000)).unwrap();
+    // As the streamer makes a chunk that does not load.
+    let stand_in = |world: &Persistent<Empty>| {
+        assert!(world.load(20, 20).is_none());
+        let mut chunk = world.finish(world.proto(&mut (), 20, 20));
+        world.read_entities(&mut chunk);
+        chunk
+    };
+    let save = |world: &Persistent<Empty>, chunk: Chunk| {
+        let chunk = Arc::new(chunk);
+        (world.save.save(&[chunk], assets.registry, &biomes)).unwrap();
+    };
+    mode(0o000);
     // Root reads it all the same.
     if fs::File::open(&external).is_err() {
-        replace(true);
-        assert!(external.is_file(), "written over");
-        fs::set_permissions(&external, fs::Permissions::from_mode(0o644)).unwrap();
+        let world = open();
+        let chunk = stand_in(&world);
+        // Another reader gets it; the stand-in is still what is loaded.
+        mode(0o644);
+        assert!((world.save.load(20, 20, assets.registry, &biomes)).is_some());
+        save(&world, chunk);
         assert!(fs::read(&external).unwrap() == written, "written over");
+
+        let world = open();
+        let mut chunk = world.load(20, 20).unwrap();
+        mode(0o000);
+        assert!(world.save.raw_chunk(20, 20).is_none());
+        mode(0o644);
+        let gold = (assets.registry.default_state("minecraft:gold_block")).unwrap();
+        chunk.set(5, 70, 5, gold.0);
+        save(&world, chunk);
+        let saved = open().load(20, 20).unwrap();
+        assert_eq!(saved.get(5, 70, 5), gold.0, "the player's edit is lost");
+        assert_eq!(saved.get(1, 64, 2), chest);
     }
-    fs::set_permissions(&external, fs::Permissions::from_mode(0o644)).unwrap();
+    mode(0o644);
     fs::write(&external, b"not zlib").unwrap();
-    replace(false);
-    let save = SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
-    assert!(save.load(20, 20, assets.registry, &biomes).is_some());
+    let world = open();
+    let chunk = stand_in(&world);
+    save(&world, chunk);
+    assert!(open().load(20, 20).is_some());
 }

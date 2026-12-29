@@ -3805,6 +3805,13 @@ fn resolve_poi(
     };
     Ok(Some(Record::Tag(Arc::new(tag))))
 }
+/// A saved record that did not read, already reported.
+#[derive(Debug)]
+struct Unread {
+    /// The record may well be whole: the system did not give it, it is past Horizon's limits,
+    /// or its upgrade failed.
+    whole: bool,
+}
 /// Whether a record did not read because its bytes are bad. Vanilla makes such a chunk
 /// again (`ChunkMap.handleChunkLoadFailure`) and saves over it.
 fn is_damaged(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -4095,7 +4102,7 @@ pub struct SaveDir {
     block_entities: Arc<block_entity_cache::BlockEntityCache>,
     /// Chunks whose entity record is damaged and not copied yet ([`damaged_entities`]).
     damaged_entities: Arc<damaged_entities::Marks>,
-    /// Chunks whose saved record did not read, though it may be whole ([`Self::keep_unread`]).
+    /// Chunks that may be whole on disk but did not load as terrain ([`Self::loaded`]).
     unread: Mutex<HashSet<(i32, i32)>>,
     /// Chunks whose entity record this folder knows holds entities. An empty
     /// save writes no record, and a delete of a record that was never written
@@ -4858,11 +4865,11 @@ impl SaveDir {
         folder: &str,
         x: i32,
         z: i32,
-    ) -> std::result::Result<Option<NamedTag>, ()> {
+    ) -> std::result::Result<Option<NamedTag>, Unread> {
         let pending = self
             .pending
             .lock()
-            .map_err(|_| ())?
+            .map_err(|_| Unread { whole: true })?
             .get(&(Folder::of(folder), x, z))
             .map(|(_, r)| r.clone());
         if let Some(record) = pending {
@@ -4881,29 +4888,31 @@ impl SaveDir {
             })
             .map_err(|e| {
                 self.report_read_failure(folder, x, z, &e);
-                if !is_damaged(e.as_ref()) {
-                    self.keep_unread(folder, x, z);
+                Unread {
+                    whole: !is_damaged(e.as_ref()),
                 }
             })
     }
-    /// A saved chunk that did not read for a reason other than damaged data (the system did
-    /// not give it, it is past Horizon's limits, or its upgrade failed) may well be whole.
-    /// Whatever stands in for it this session is not written over it.
-    fn keep_unread(&self, folder: &str, x: i32, z: i32) {
-        if self.backend.is_none() && Folder::of(folder) == Folder::Region {
-            self.unread
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert((x, z));
+    /// What loading the terrain of `x, z` gave. When its record did not read but may be whole,
+    /// the chunk generated in its place ([`Chunk::stand_in`]) is not written over it. Only
+    /// the loads that make a column count: a failed read for anything else (a structure
+    /// search, far terrain) says nothing about the chunk a player already has.
+    fn loaded<T>(&self, x: i32, z: i32, read: std::result::Result<Option<T>, Unread>) -> Option<T> {
+        let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
+        match &read {
+            Ok(Some(_)) => {
+                unread.remove(&(x, z));
+            }
+            Err(Unread { whole: true }) if self.backend.is_none() => {
+                unread.insert((x, z));
+            }
+            _ => {}
         }
+        read.ok().flatten()
     }
-    /// The chunk at `x, z` loaded after all, as the column a player gets: what is saved from
-    /// now on has what was in it. Any other read leaves a stand-in loaded, so does not count.
-    fn read_after_all(&self, x: i32, z: i32) {
-        self.unread
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(x, z));
+    fn is_unread(&self, x: i32, z: i32) -> bool {
+        let unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
+        unread.contains(&(x, z))
     }
     fn intern_record_fluids(&self, folder: &str, root: &NamedTag) {
         if self.trusted_fluid_load && folder == "region" {
@@ -4916,7 +4925,7 @@ impl SaveDir {
         folder: &str,
         x: i32,
         z: i32,
-    ) -> std::result::Result<Option<NamedTag>, ()> {
+    ) -> std::result::Result<Option<NamedTag>, Unread> {
         let Some(mut record) = self.try_read_record_raw(folder, x, z)? else {
             return Ok(None);
         };
@@ -4924,8 +4933,7 @@ impl SaveDir {
             Ok(()) => Ok(Some(record)),
             Err(e) => {
                 self.report_read_failure(folder, x, z, &e);
-                self.keep_unread(folder, x, z);
-                Err(())
+                Err(Unread { whole: true })
             }
         }
     }
@@ -4976,12 +4984,14 @@ impl SaveDir {
         z: i32,
         registry: &BlockRegistry,
         biomes: &Biomes,
-    ) -> std::result::Result<Option<Chunk>, ()> {
+    ) -> std::result::Result<Option<Chunk>, Unread> {
         let root = if let Some(backend) = &self.backend {
             match self
                 .backend_chunk(backend.as_ref(), x, z, registry, biomes, false)
-                .map_err(|e| self.report_read_failure("region", x, z, &e))?
-            {
+                .map_err(|e| {
+                    self.report_read_failure("region", x, z, &e);
+                    Unread { whole: false }
+                })? {
                 Some(BackendChunk::Chunk(chunk)) => return Ok(Some(*chunk)),
                 Some(BackendChunk::Tag(root)) => root,
                 None => return Ok(None),
@@ -5002,13 +5012,13 @@ impl SaveDir {
                     == Some(ChunkStatus::Full)
             {
                 self.report_read_failure("region", x, z, &"invalid native full chunk record");
-                return Err(());
+                return Err(Unread { whole: false });
             }
             return Ok(None);
         };
         if self.backend.is_some() && (chunk.x, chunk.z) != (x, z) {
             self.report_read_failure("region", x, z, &"invalid native chunk coordinates");
-            return Err(());
+            return Err(Unread { whole: false });
         }
         Ok(Some(chunk))
     }
@@ -5207,7 +5217,19 @@ impl SaveDir {
         registry: &BlockRegistry,
         biomes: &Biomes,
     ) -> Option<SavedProto> {
-        let root = self.read_record("region", x, z)?;
+        self.try_load_proto(x, z, registry, biomes).ok().flatten()
+    }
+    /// `load_proto`, telling a chunk not saved as a proto chunk from a read that failed.
+    fn try_load_proto(
+        &self,
+        x: i32,
+        z: i32,
+        registry: &BlockRegistry,
+        biomes: &Biomes,
+    ) -> std::result::Result<Option<SavedProto>, Unread> {
+        let Some(root) = self.try_read_record("region", x, z)? else {
+            return Ok(None);
+        };
         let tables = self.tables.get().map(|t| &**t);
         let Some(mut proto) = decode_proto(&root, registry, biomes, tables, self.shape.column())
         else {
@@ -5223,14 +5245,14 @@ impl SaveDir {
             {
                 self.report_read_failure("region", x, z, &"invalid native proto chunk record");
             }
-            return None;
+            return Ok(None);
         };
         if self.backend.is_some() && (proto.column.x, proto.column.z) != (x, z) {
             self.report_read_failure("region", x, z, &"invalid native proto coordinates");
-            return None;
+            return Ok(None);
         }
         self.bake_upgraded_biomes(&root.tag, &mut proto.column, biomes);
-        Some(proto)
+        Ok(Some(proto))
     }
     /// Queue proto chunks for the writer thread; loads see them meanwhile.
     pub fn save_protos(
@@ -5291,7 +5313,7 @@ impl SaveDir {
         x: i32,
         z: i32,
         status: Option<&mut crate::chunk::EntityRead>,
-        mut read_record: impl FnMut() -> std::result::Result<Option<NamedTag>, ()>,
+        mut read_record: impl FnMut() -> std::result::Result<Option<NamedTag>, Unread>,
     ) -> Result<Vec<Tag>> {
         let key = (x, z);
         // A pending record answers directly. Each retry needs another change
@@ -9153,8 +9175,8 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
         self.save
             .tables
             .get_or_init(|| Arc::new(SaveTables::new(&self.registry)));
-        let mut chunk = self.save.load(x, z, self.registry.registry, &self.biomes)?;
-        self.save.read_after_all(x, z);
+        let read = (self.save).try_load(x, z, self.registry.registry, &self.biomes);
+        let mut chunk = self.save.loaded(x, z, read)?;
         for s in &mut chunk.sections {
             Arc::make_mut(s).compact();
         }
@@ -9162,6 +9184,7 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
         Some(chunk)
     }
     fn read_entities(&self, chunk: &mut Chunk) {
+        chunk.stand_in = self.save.is_unread(chunk.x, chunk.z);
         self.save.read_chunk_entities(chunk);
     }
     fn accept_entities(&self, chunk: &mut Chunk) {
@@ -9203,9 +9226,8 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
         self.inner.idle(worker);
     }
     fn proto(&self, worker: &mut G::Worker, x: i32, z: i32) -> crate::streaming::Proto {
-        let saved = self
-            .save
-            .load_proto(x, z, self.registry.registry, &self.biomes);
+        let read = (self.save).try_load_proto(x, z, self.registry.registry, &self.biomes);
+        let saved = self.save.loaded(x, z, read);
         // A saved proto chunk resumes where it was saved, as vanilla's does.
         // A record from another slot (a copied region file) is laid over this slot's own terrain.
         let mut proto = saved
@@ -9214,7 +9236,6 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
             .and_then(|saved| self.inner.resume_proto(worker, saved))
             .unwrap_or_else(|| self.inner.proto(worker, x, z));
         if let Some(saved) = saved {
-            self.save.read_after_all(x, z);
             self.inner.restore_proto(&mut proto, saved);
         }
         proto
