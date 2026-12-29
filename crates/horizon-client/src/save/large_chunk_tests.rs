@@ -157,16 +157,19 @@ fn a_stand_in_is_not_written_over_a_record_that_may_be_whole() {
     };
     let save = |world: &Persistent<Empty>, chunk: Chunk| {
         let chunk = Arc::new(chunk);
-        (world.save.save(&[chunk], assets.registry, &biomes)).unwrap();
+        (world.save.save_later(&[chunk], assets.registry, &biomes)).unwrap();
+        world.save.flush().unwrap();
     };
     mode(0o000);
     // Root reads it all the same.
     if fs::File::open(&external).is_err() {
         let world = open();
         let chunk = stand_in(&world);
-        // Another reader gets it; the stand-in is still what is loaded.
+        // Saved before anything reads the record again, then after a load gets it.
+        save(&world, chunk.clone());
         mode(0o644);
-        assert!((world.save.load(20, 20, assets.registry, &biomes)).is_some());
+        assert!(fs::read(&external).unwrap() == written, "written over");
+        assert!(world.load(20, 20).is_some());
         save(&world, chunk);
         assert!(fs::read(&external).unwrap() == written, "written over");
 

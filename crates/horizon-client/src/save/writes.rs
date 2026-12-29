@@ -303,9 +303,6 @@ impl SaveDir {
         poi: &mut Vec<Record>,
     ) {
         let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
-        if unread.is_empty() {
-            return;
-        }
         let mut snapshots = std::mem::take(poi).into_iter();
         let mut kept = Vec::new();
         records.retain(|((x, z), record, _)| {
@@ -313,9 +310,12 @@ impl SaveDir {
             if record.deletes() {
                 unread.remove(&(*x, *z));
             }
-            // A chunk that was there before the failed read is the player's own.
-            let own = matches!(record, Record::Chunk(chunk, ..) if !chunk.stand_in);
-            let keep = own || !unread.contains(&(*x, *z));
+            // A chunk tells for itself: one that was there before the failed read is the
+            // player's own, and a stand-in stays one when a later read gets the record.
+            let keep = match record {
+                Record::Chunk(chunk, ..) => !chunk.stand_in,
+                _ => !unread.contains(&(*x, *z)),
+            };
             if keep {
                 poi.extend(snapshot);
             } else {
