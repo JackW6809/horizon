@@ -17,19 +17,26 @@ fn upgrade(world: &mut World, chunk: (i32, i32), data: &UpgradeData) -> Vec<(Blo
 /// `String.valueOf`.
 #[test]
 fn numbers_and_section_keys_are_read_as_vanilla_reads_them() {
-    let tick = "neighbor_fluid_ticks:[{i:\"minecraft:water\",x:1,y:64,z:2,t";
-    assert_eq!(
-        data(&format!("{{Sides:4.0d,{tick}:5.0d,p:0}}]}}")),
-        data(&format!("{{Sides:4,{tick}:5,p:0}}]}}"))
-    );
-    assert_eq!(
-        data(&format!("{{Sides:-1.5d,{tick}:-1.5d,p:0}}]}}")),
-        data(&format!("{{Sides:-2,{tick}:-1,p:0}}]}}"))
-    );
-    assert_eq!(
-        data("{Indices:{\"01\":[I;1],\"+1\":[I;2],\"1\":[I;3]}}"),
-        data("{Indices:{\"1\":[I;3]}}")
-    );
+    let read = |sides: &str, delay: &str| {
+        data(&format!(
+            "{{Sides:{sides},Indices:{{\"01\":[I;1],\"+1\":[I;2],\"1\":[I;3]}},\
+             neighbor_fluid_ticks:[{{i:\"minecraft:water\",x:1,y:64,z:2,t:{delay},p:0}}]}}"
+        ))
+    };
+    let expected = |sides, delay| UpgradeData {
+        sides,
+        indices: vec![(1, vec![3])],
+        block_ticks: vec![],
+        fluid_ticks: vec![SavedTick {
+            kind: "minecraft:water".into(),
+            pos: [1, 64, 2],
+            delay,
+            priority: 0,
+        }],
+    };
+    assert_eq!(read("4.0d", "5.0d"), expected(4, 5));
+    // -2 is every side but the first.
+    assert_eq!(read("-1.5d", "-1.5d"), expected(0b1111_1110, -1));
 }
 
 #[test]
