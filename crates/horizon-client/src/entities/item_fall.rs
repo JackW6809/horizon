@@ -14,6 +14,7 @@ impl ItemEntity {
             section_order: 0,
             no_gravity: false,
             health: 5,
+            destroyed: false,
             fire_ticks: 0,
             thrower: None,
             target: None,

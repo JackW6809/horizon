@@ -798,6 +798,26 @@ mod sweep_tests {
         });
     }
 
+    /// An item loaded with `Health` 0 is alive, so a part's pushes reach it too.
+    #[test]
+    #[ignore = "daily"]
+    fn a_part_pushes_an_item_saved_without_health() {
+        let part = InsidePart::default();
+        let mods = install_inside_mod("inside-item-no-health", &part);
+        mod_platform::testing::with_mods(mods, || {
+            crate::game::native_entity_refs::tests::with_game(|game| {
+                let _ = horizon_client::block_contact::HOOKS.set(super::BLOCK_CONTACT_HOOKS);
+                let mut item = item_at_blocks(game);
+                item.health = 0;
+                let before = item.velocity.x;
+                horizon_client::block_contact::in_level(Some("minecraft:overworld"), || {
+                    game.sweep_item_inside(&mut item);
+                });
+                assert!((item.velocity.x - before - 1.0).abs() < 1e-9);
+            });
+        });
+    }
+
     /// A killing write stops the item's flush: the walk still reaches both blocks,
     /// the writes after the destruction never apply.
     #[test]

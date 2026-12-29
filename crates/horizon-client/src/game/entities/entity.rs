@@ -672,7 +672,7 @@ impl horizon_client::block_contact::InsideWalk for ItemInside<'_, '_> {
         )
     }
     fn is_alive(&self) -> bool {
-        self.item.health > 0
+        !self.item.destroyed
     }
     fn block(&self, at: horizon_core::position::BlockPos) -> horizon_world::registry::BlockStateId {
         self.game.world.block(at.x, at.y, at.z)
@@ -969,7 +969,7 @@ impl Game<'_> {
         // `applyAndClear`: the writes apply in the collector's order, in this
         // item's tick, until it is destroyed.
         for planned in effects.take_planned() {
-            if item.health <= 0 {
+            if item.destroyed {
                 break;
             }
             if let mod_api::PlannedInside::Write(write) = planned {
@@ -1186,7 +1186,8 @@ impl Game<'_> {
             item.health = (item.health as f32 - step.damage) as i32;
             item.needs_sync = true;
             self.item_damage_event(item.position, None);
-            return item.health <= 0;
+            item.destroyed = item.health <= 0;
+            return item.destroyed;
         }
         false
     }
@@ -1246,7 +1247,7 @@ impl Game<'_> {
         }
         if !no_physics
             && item.on_ground
-            && item.health > 0
+            && !item.destroyed
             && mod_api::__private::has_scoped_hook(mod_api::HookId::StepOn)
             && self.item_step_parts(item, client)
         {

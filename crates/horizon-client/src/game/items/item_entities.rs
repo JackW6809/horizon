@@ -501,7 +501,6 @@ impl Game<'_> {
             // before `ItemEntity.tick` moves it.
             let (start, start_in_lava) =
                 (item.position, item.in_lava(&self.world, self.res.facts()));
-            let start_health = item.health;
             let mut at_turn = |item: &mut ItemEntity| {
                 // `getEntityCollisions(entity, bounds.expandTowards(movement))`: the boxes around
                 // where the item can reach this tick.
@@ -559,7 +558,7 @@ impl Game<'_> {
             for splash in entered {
                 self.apply_item_splash(splash);
             }
-            if discarded && item.health <= 0 {
+            if discarded && item.destroyed {
                 // Step damage destroyed the moving item before its inside walk.
                 removed[i] = true;
                 if provenance && !fake_item {
@@ -592,8 +591,7 @@ impl Game<'_> {
                 })
             };
             self.post_item_hits(merging, burning.events, start);
-            // `ItemEntity.hurtServer` discards; a saved `Health` of 0 alone does not.
-            if item.health <= 0 && item.health < start_health {
+            if item.destroyed {
                 removed[i] = true;
                 if provenance && !fake_item {
                     gone.push((

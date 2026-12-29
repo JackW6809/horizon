@@ -116,14 +116,14 @@ impl ItemEntity {
         }
         // LavaCauldronBlock.entityInside applies LAVA_IGNITE and then lavaHurt.
         // A cauldron is not a lava fluid, and removed items get no block effects.
-        if !hits.destroyed(self) && !fire_immune {
+        if !self.destroyed && !fire_immune {
             let contacts = usize::from(fluid == Fluid::Lava) + cauldron_contacts;
             if contacts > 0 {
                 self.fire_ticks = self.fire_ticks.max(300);
             }
             // StepBasedCollector coalesces ignition but keeps each lavaHurt.
             for _ in 0..contacts {
-                if hits.destroyed(self) {
+                if self.destroyed {
                     break;
                 }
                 if can_be_hurt_by(&self.stack, "minecraft:lava")
@@ -152,7 +152,7 @@ impl ItemEntity {
         }
         let extinguished = self.extinguish_if_wet(fluid == Fluid::Water, in_rain, was_on_fire);
         ItemEnvironmentTick {
-            alive: !hits.destroyed(self),
+            alive: !self.destroyed,
             lava_hurt,
             extinguished,
             spilled: hits.spilled,

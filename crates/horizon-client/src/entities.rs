@@ -305,6 +305,9 @@ pub struct ItemEntity {
     /// before joining the level.
     pub section_order: u64,
     pub health: i32,
+    /// A hit emptied the health, so `ItemEntity.hurtServer` discarded the item.
+    /// One loaded with a `Health` of 0 is alive until then.
+    pub destroyed: bool,
     pub fire_ticks: i32,
     pub id: u32,
     pub stack: ItemStack,
@@ -725,6 +728,7 @@ impl ItemEntity {
         if self.health > 0 {
             return None;
         }
+        self.destroyed = true;
         // `ItemStack.onDestroyed` runs the item's own arm, and the component
         // the stack holds is the dispatch: a bundle's (`BundleItem.onDestroyed`)
         // `bundle_contents` and a container item's (`BlockItem.onDestroyed`)
@@ -3724,6 +3728,7 @@ fn dropped_item(at: Vec3, stack: ItemStack) -> ItemEntity {
         target: None,
         stack,
         health: 5,
+        destroyed: false,
         fire_ticks: 0,
         position: at,
         previous: at,
