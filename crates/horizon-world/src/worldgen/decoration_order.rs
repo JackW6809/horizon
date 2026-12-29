@@ -39,8 +39,8 @@ pub struct DecorationOrder {
     /// streamer schedules decoration: a fast hasher, not SipHash.
     rank: FxHashMap<(i32, i32), u64>,
     next: u64,
-    /// The chunk the player was ranked around last, if a player was there.
-    player: Option<(i32, i32)>,
+    /// The chunks the level's players were in last ([`Self::move_players`]).
+    players: Vec<(i32, i32)>,
     /// Slots of `PlayerTicketTracker.toUpdateFromLevel`, once above
     /// [`TICKET_SET_CAPACITY`]. It is only ever `clear`ed, so it never shrinks.
     ticket_capacity: u64,
@@ -63,16 +63,31 @@ impl DecorationOrder {
         radius: i32,
         decorated: impl Fn(i32, i32) -> bool,
     ) {
-        let player = (radius >= 0).then_some(center);
-        if let (Some(old), Some(new)) = (self.player, player) {
-            self.ticket_capacity = grown_capacity(self.ticket_capacity, changed_chunks(old, new));
-        }
-        self.player = player;
         for (x, z) in order_with(center, radius, self.ticket_slots()) {
             if !decorated(x, z) {
                 self.rank.insert((x, z), self.next);
                 self.next += 1;
             }
+        }
+    }
+
+    /// The chunks the level's players are in now, given every tick: a long jump, or several
+    /// players at once, grows the ticket map.
+    pub fn move_players(&mut self, players: impl Iterator<Item = (i32, i32)>) {
+        let mut now: Vec<_> = players.collect();
+        now.sort_unstable();
+        now.dedup();
+        if now != self.players {
+            // Doubled as often as it takes: a batch may hold many players.
+            loop {
+                let slots = self.ticket_slots();
+                let changed = changed_chunks(&self.players, &now, slots / 4 * 3);
+                self.ticket_capacity = grown_capacity(slots, changed);
+                if self.ticket_capacity == slots {
+                    break;
+                }
+            }
+            self.players = now;
         }
     }
 
@@ -160,26 +175,45 @@ fn ticket_hash(x: i32, z: i32) -> u64 {
     h ^ (h >> 16)
 }
 
-/// The chunks whose tracked player distance a move from `old` to `new`
-/// changes: `DistanceManager` takes the player out and puts it back before the
-/// tracker runs, so these are the entries of one batch of `toUpdateFromLevel`.
-fn changed_chunks(old: (i32, i32), new: (i32, i32)) -> u64 {
-    if old == new {
+/// The chunks whose distance to the nearest player changes when the players' chunks (sorted,
+/// each once) go from `old` to `new`, counted no further than `enough`: `DistanceManager` moves
+/// every player before the tracker runs, so these are the entries of one batch of
+/// `toUpdateFromLevel`.
+fn changed_chunks(old: &[(i32, i32)], new: &[(i32, i32)], enough: u64) -> u64 {
+    let moved: Vec<_> = old
+        .iter()
+        .filter(|p| new.binary_search(p).is_err())
+        .chain(new.iter().filter(|p| old.binary_search(p).is_err()))
+        .copied()
+        .collect();
+    let side = 2 * TRACKED as u64 + 1;
+    // Two squares that all but coincide hold hardly more chunks than one: a step stays small.
+    let spread = |axis: fn(&(i32, i32)) -> i32| {
+        let (low, high) = (moved.iter().map(axis).min(), moved.iter().map(axis).max());
+        side + u64::from(high.unwrap_or(0).abs_diff(low.unwrap_or(0)))
+    };
+    let most = (spread(|p| p.0) * spread(|p| p.1)).min(side * side * moved.len() as u64);
+    if most <= enough {
         return 0;
     }
-    let level = |x: i32, z: i32, p: (i32, i32)| {
-        x.abs_diff(p.0).max(z.abs_diff(p.1)).min(TRACKED as u32 + 1)
+    let level = |players: &[(i32, i32)], (x, z): (i32, i32)| {
+        let nearest = players.iter().map(|p| x.abs_diff(p.0).max(z.abs_diff(p.1)));
+        nearest.min().unwrap_or(u32::MAX).min(TRACKED as u32 + 1)
     };
     let mut changed = 0;
-    for (around, other) in [(new, None), (old, Some(new))] {
-        for dx in -TRACKED..=TRACKED {
-            for dz in -TRACKED..=TRACKED {
-                let (x, z) = (around.0 + dx, around.1 + dz);
-                // The second square counts only what the first did not cover.
-                if other.is_none_or(|p| level(x, z, p) > TRACKED as u32) {
-                    changed += u64::from(level(x, z, old) != level(x, z, new));
+    for (i, around) in moved.iter().enumerate() {
+        for x in around.0 - TRACKED..=around.0 + TRACKED {
+            for z in around.1 - TRACKED..=around.1 + TRACKED {
+                // Counted with the first square that holds it.
+                if level(&moved[..i], (x, z)) > TRACKED as u32
+                    && level(old, (x, z)) != level(new, (x, z))
+                {
+                    changed += 1;
                 }
             }
+        }
+        if changed > enough {
+            break;
         }
     }
     changed
@@ -552,8 +586,10 @@ mod tests {
     #[test]
     fn a_long_jump_grows_the_ticket_map_as_vanilla() {
         let mut order = DecorationOrder::default();
+        order.move_players([(-33, 4)].into_iter());
         order.reassign((-33, 4), 8, |_, _| false);
         let spawn: std::collections::HashSet<_> = order.ordered().into_iter().collect();
+        order.move_players([(-73, -27)].into_iter());
         order.reassign((-73, -27), 8, |x, z| spawn.contains(&(x, z)));
         let rank = |(dx, dz): (i32, i32)| order.rank(-73 + dx, -27 + dz).unwrap();
         for (first, then) in [

@@ -3571,12 +3571,15 @@ impl Game<'_> {
         horizon_threads::release_everywhere();
     }
 
+    fn spectators_generate_chunks(&self) -> bool {
+        self.ui
+            .rules
+            .bool_at(horizon_client::gamerules::vanilla::SPECTATORS_GENERATE_CHUNKS)
+    }
+
     /// The first loading guest chunk in the level in place, if any.
     fn loading_guest_chunk(&self) -> Option<(i32, i32)> {
-        let rule = self
-            .ui
-            .rules
-            .bool_at(horizon_client::gamerules::vanilla::SPECTATORS_GENERATE_CHUNKS);
+        let rule = self.spectators_generate_chunks();
         self.lan.as_ref().and_then(|h| {
             // A held player (arriving from another server) is sent the level too, so it
             // holds the world loaded around it as a placed player does.
@@ -3598,6 +3601,10 @@ impl Game<'_> {
     /// nobody is online a dedicated server keeps none (vanilla has no spawn
     /// ticket), an integrated one the spawn chunk's.
     pub(super) fn update_dedicated_streaming(&mut self) {
+        let rule = self.spectators_generate_chunks();
+        let host = self.lan.as_ref();
+        let players = host.into_iter().flat_map(|h| h.loading_chunks(rule));
+        self.streaming.move_players(players);
         let guest = self.loading_guest_chunk();
         self.streaming.radius = streaming_radius(
             self.is_dedicated_server(),
@@ -5276,6 +5283,55 @@ mod tests {
             a[1].contains("Alex") && a[1].contains(", ") && a[1].contains("Steve"),
             "{a:?}"
         );
+    }
+
+    /// The streaming centre goes from one player to another, or to the spawn, without anybody
+    /// moving: only a player's own jump grows the ticket map.
+    #[test]
+    #[ignore = "daily"]
+    fn the_ticket_map_grows_with_a_players_jump_not_with_the_streaming_centre() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let mut tick = |conn, x: f64, dimension: &str| {
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                hub.update_guest(conn, |guest| {
+                    guest.position[0] = x;
+                    guest.dimension = dimension.into();
+                })
+                .unwrap();
+                game.update_dedicated_streaming();
+                (game.streaming.center.0, game.streaming.ticket_slots())
+            };
+            assert_eq!(tick(12, 8.0, "minecraft:overworld"), (0, 8192));
+            assert_eq!(tick(13, 16_008.0, "minecraft:overworld"), (0, 8192));
+            assert_eq!(tick(12, 8.0, "minecraft:the_nether"), (1000, 8192));
+            assert_eq!(tick(12, 32_008.0, "minecraft:overworld").1, 8192);
+            assert_eq!(tick(13, 8.0, "minecraft:overworld").1, 16_384);
+        });
+    }
+
+    /// Nothing ticks a level its last player left, which still has to notice that they are gone.
+    #[test]
+    #[ignore = "daily"]
+    fn coming_back_to_an_empty_level_does_not_grow_its_ticket_map() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let mut tick = |x: f64, dimension: &str| {
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                for conn in [12, 13] {
+                    hub.update_guest(conn, |guest| {
+                        guest.position[0] = x;
+                        guest.dimension = dimension.into();
+                    })
+                    .unwrap();
+                }
+                game.tick_server(false).unwrap();
+                game.enter_level(crate::game::Dim::Overworld).unwrap();
+                game.streaming.ticket_slots()
+            };
+            assert_eq!(tick(8.0, "minecraft:overworld"), 8192);
+            assert_eq!(tick(8.0, "minecraft:the_nether"), 8192);
+            assert_eq!(tick(16_008.0, "minecraft:overworld"), 8192);
+            assert_eq!(tick(8.0, "minecraft:overworld"), 16_384);
+        });
     }
 
     #[test]

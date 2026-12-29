@@ -4606,6 +4606,14 @@ impl Streaming {
     fn in_range(&self, x: i32, z: i32, margin: i32) -> bool {
         self.ranges().in_range(x, z, margin)
     }
+    /// The chunks the level's players are in, every tick (see [`DecorationOrder::move_players`]).
+    pub fn move_players(&mut self, players: impl Iterator<Item = (i32, i32)>) {
+        self.decoration_order.move_players(players);
+    }
+    /// See [`DecorationOrder::ticket_slots`].
+    pub fn ticket_slots(&self) -> u64 {
+        self.decoration_order.ticket_slots()
+    }
     /// Rank the 3x3 a chunk loaded to FULL decorates, in one generation
     /// task's order (`ChunkGenerationTask`: x-outer, z-inner), after every
     /// chunk ranked before.

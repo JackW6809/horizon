@@ -1901,6 +1901,7 @@ impl Game<'_> {
             let _span = horizon_client::spans::guard("idle_borders");
             result = self.tick_idle_borders(&order);
         }
+        self.players_left_levels(&order);
         // Finish unloading even if the empty server paused before the workers finished.
         if result.is_ok() {
             result = self.drain_idle_levels(&order);
@@ -2308,6 +2309,23 @@ impl Game<'_> {
             .iter()
             .map(|t| (t.chunk, (block_ticking - t.level).max(1)))
             .collect()
+    }
+
+    /// A level left out of the tick has no players: whoever comes back joins it, and does not
+    /// jump there from where they left.
+    fn players_left_levels(&mut self, ticked: &[Dim]) {
+        let left: Vec<Dim> = self
+            .levels
+            .parked
+            .keys()
+            .copied()
+            .filter(|&dim| !ticked.contains(&dim) && !self.needs_view_pass(dim))
+            .collect();
+        for dim in left {
+            if let Some(parked) = self.levels.parked.get_mut(&dim) {
+                parked.streaming.move_players(std::iter::empty());
+            }
+        }
     }
 
     /// `ServerLevel.tick` runs its chunk source even past the 300 empty ticks.
