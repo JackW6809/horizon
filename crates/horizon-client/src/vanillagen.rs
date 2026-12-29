@@ -29,6 +29,7 @@ use {
         },
     },
 };
+pub mod ahead;
 mod lod;
 mod structure_mobs;
 use lod::VanillaLodSampler;
@@ -94,6 +95,8 @@ pub struct VanillaTerrain {
     /// The last generator built for another seed by [`generate_scratch`](Self::generate_scratch),
     /// so a command that asks chunk after chunk builds the pipeline once.
     scratch_generator: std::sync::Mutex<Option<(i64, OverworldGenerator)>>,
+    /// A new world's first chunks, made while the server started.
+    ahead: Option<Arc<ahead::Ahead>>,
 }
 
 /// One 16-high section of a chunk generated on the side by [`VanillaTerrain::generate_scratch`].
@@ -300,6 +303,20 @@ impl VanillaTerrain {
         regions: Option<Arc<RegionLayout>>,
     ) -> crate::Result<Self> {
         let data: Arc<GeneratorData> = shared_resource_data(resources, overrides)?;
+        if let Some(ahead) = ahead::take(
+            &data,
+            seed,
+            preset,
+            dimension,
+            structures,
+            saved_stem,
+            regions.is_some(),
+        ) {
+            let mut terrain =
+                Self::assemble(resources, ahead.generator().clone(), seed, dimension)?;
+            terrain.ahead = Some(ahead);
+            return Ok(terrain);
+        }
         // Its decoration too, the first time a biome source asks for it.
         let generator = crate::spans::startup::time("worldgen.generator", || {
             OverworldGenerator::for_world_with_settings(
@@ -568,6 +585,7 @@ impl VanillaTerrain {
             mod_terrain: false,
             alias: Default::default(),
             scratch_generator: Default::default(),
+            ahead: None,
         })
     }
     /// The column the dimension's chunks hold (its build range's).
@@ -1007,6 +1025,9 @@ impl VanillaTerrain {
     }
     /// NoiseBasedChunkGenerator.getOrigin: where the world spawn search starts.
     pub fn origin(&self) -> crate::Result<ChunkPos> {
+        if let Some(origin) = self.ahead.as_ref().and_then(|ahead| ahead.origin()) {
+            return Ok(origin);
+        }
         Ok(self.generator.origin()?)
     }
     /// Concentric ring positions of a structure set (strongholds), searched
@@ -1179,6 +1200,11 @@ impl VanillaTerrain {
     /// Give the generator its level's chunk alias: only stored chunks own structure starts, and a
     /// region across an aliased edge decorates with its neighbours at their aliases.
     pub fn set_alias(&self, alias: horizon_core::chunk_alias::LevelAlias) {
+        if alias.is_some()
+            && let Some(ahead) = &self.ahead
+        {
+            ahead.end();
+        }
         *self.alias.write().unwrap_or_else(|e| e.into_inner()) = alias;
     }
     fn alias(&self) -> horizon_core::chunk_alias::LevelAlias {
@@ -1260,9 +1286,16 @@ impl ChunkGenerator for VanillaTerrain {
         worker.release();
     }
     fn all_idle(&self) {
+        if let Some(ahead) = &self.ahead {
+            ahead.all_idle();
+        }
         self.generator.release_caches();
     }
     fn forget_kept_starts(&self) {
+        if let Some(ahead) = &self.ahead {
+            // Nobody came for them.
+            ahead.end();
+        }
         self.generator.forget_structure_starts();
     }
     fn forget_starts_of(&self, which: &dyn Fn(i32, i32) -> bool) {
@@ -1304,7 +1337,15 @@ impl ChunkGenerator for VanillaTerrain {
             self.elapsed_ms().max(1),
             std::sync::atomic::Ordering::Relaxed,
         );
-        match worker.generate_proto(ChunkPos::new(x, z)) {
+        let ahead = self.ahead.as_ref().and_then(|ahead| {
+            ahead.end_if_old();
+            ahead.take((x, z))
+        });
+        let made = match ahead {
+            Some(chunk) => Ok(*chunk),
+            None => worker.generate_proto(ChunkPos::new(x, z)),
+        };
+        match made {
             Ok(mut chunk) => {
                 // A mod's shape goes on the terrain before anything reads it (far terrain samples
                 // proto chunks) or decorates it; `finish` lays it again over what features wrote.
@@ -1871,6 +1912,8 @@ mod default_block_entity_tests {
     }
 }
 
+#[cfg(test)]
+mod ahead_tests;
 #[cfg(test)]
 mod resume_tests;
 #[cfg(test)]

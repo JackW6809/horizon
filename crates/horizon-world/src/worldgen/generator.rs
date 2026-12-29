@@ -2138,6 +2138,11 @@ where
             .get()
             .is_some_and(|world| world.is_old_chunk(chunk.x, chunk.z))
     }
+    fn prefetch_old_chunks(&self, chunks: &mut [ChunkPos]) {
+        if let Some(world) = self.pipeline.old_world.get() {
+            world.prefetch_old_chunks(chunks);
+        }
+    }
     fn saved_starts(&self, chunk: ChunkPos) -> Vec<super::blending::SavedStart> {
         self.pipeline
             .old_world
@@ -3986,12 +3991,7 @@ impl OverworldGenerator {
         } else if let Some(stem) = saved_stem {
             stem.clone()
         } else {
-            let preset_json: Value = serde_json::from_str(
-                data.world_presets
-                    .get(preset)
-                    .ok_or_else(|| GeneratorError::Missing("world preset", preset.to_owned()))?,
-            )?;
-            preset_json["dimensions"][dimension].clone()
+            data.preset_stem(preset, dimension)?
         };
         checked_height(&data.dimension_types, &stem["type"])?;
         match stem["generator"]["type"].as_str() {

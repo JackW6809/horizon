@@ -458,7 +458,8 @@ impl Game<'_> {
     /// (`canCollideWith`, which for every mover but a vehicle is
     /// `canBeCollidedWith`): a boat, a living shulker, a happy ghast held
     /// still. A pushed boat or minecart collides by `canVehicleCollide`
-    /// instead, which this doesn't cover, and the player moves itself.
+    /// instead, which this doesn't cover. Players take only the mod solids
+    /// here; the ordinary player tick handles vanilla entity collisions.
     fn pushed_entity_colliders(&self, target: MoveWho) -> Vec<Aabb> {
         match target {
             MoveWho::Entity(EntityHandle::Boat(_) | EntityHandle::Cart(_)) => Vec::new(),
@@ -468,7 +469,18 @@ impl Game<'_> {
                 boxes.retain(|b| *b != own);
                 boxes
             }
-            _ => Vec::new(),
+            MoveWho::Player => {
+                let mut boxes = Vec::new();
+                self.add_player_mod_boxes(&mut boxes, self.own_entity_id() as u32, self.riding);
+                boxes
+            }
+            MoveWho::Guest(conn) => {
+                let mut boxes = Vec::new();
+                if let Some(g) = self.command_guest(conn) {
+                    self.add_player_mod_boxes(&mut boxes, g.entity_id as u32, g.vehicle);
+                }
+                boxes
+            }
         }
     }
 
@@ -678,6 +690,7 @@ impl Game<'_> {
                 | EntityHandle::Projectile(_)
                 | EntityHandle::Rocket(_)
                 | EntityHandle::Trident(_)
+                | EntityHandle::General(_)
         ) {
             return false;
         }
@@ -690,7 +703,10 @@ impl Game<'_> {
             entity.no_physics(self.persist.no_physics.get(&entity.id()).copied()),
             entity.is_alive(),
         ));
-        if !alive || !self.ordered_live_passengers(id).is_empty() {
+        if !alive
+            || !self.ordered_live_passengers(id).is_empty()
+            || matches!(handle, EntityHandle::General(_)) && self.seat_counts(id).1 != 0
+        {
             return false;
         }
         let target = MoveWho::Entity(handle);
@@ -880,7 +896,7 @@ impl Game<'_> {
                 }
                 _ => {}
             }
-            self.apply_push(&mut gate, target, movement);
+            self.apply_push(&mut gate, target, movement, None);
             return;
         }
         let entities = self.pushed_entity_colliders(target);
@@ -904,7 +920,7 @@ impl Game<'_> {
             return;
         };
         if moved.length_squared() > 0.0 {
-            self.apply_push(&mut gate, target, moved);
+            self.apply_push(&mut gate, target, moved, None);
         }
         self.set_pushed_on_ground(target, movement, moved);
         if let MoveWho::Entity(EntityHandle::Mob(i)) = target
@@ -1143,7 +1159,12 @@ impl Game<'_> {
             let dy = added.collide(Axis::Y, body.bounds.move_by(Vec3::new(0.0, 1.0, 0.0)), -1.0);
             // `teleportRelative`, a position assignment the design excludes
             // from `entity_move` (arismoko/horizon#2414): a pending gate, never armed.
-            self.apply_push(&mut MoveGate::new(), target, Vec3::new(0.0, 1.0 + dy, 0.0));
+            self.apply_push(
+                &mut MoveGate::new(),
+                target,
+                Vec3::new(0.0, 1.0 + dy, 0.0),
+                None,
+            );
         }
     }
 
@@ -1293,7 +1314,7 @@ impl Game<'_> {
             mob.vertical_collision = false;
             mob.vertical_collision_below = false;
             if movement != Vec3::ZERO {
-                self.apply_push(&mut gate, target, movement);
+                self.apply_push(&mut gate, target, movement, Some(piston_direction));
             }
             let after = before.move_by(movement);
             self.piston_block_triggers(target, before, after);
@@ -1317,7 +1338,7 @@ impl Game<'_> {
             }
             self.piston_block_triggers(target, before, before);
             self.piston_cactus_contact(target, before, before, pricked);
-            self.release_after_block_move(target);
+            self.release_after_block_move(target, Some(piston_direction));
             return;
         }
         // `Entity.move`: a projectile a cobweb or powder snow holds stops dead
@@ -1399,10 +1420,10 @@ impl Game<'_> {
         let moved = resolved.length_squared() > 1.0e-7
             || limited.length_squared() - resolved.length_squared() < 1.0e-7;
         if moved {
-            self.apply_push(&mut gate, target, resolved);
+            self.apply_push(&mut gate, target, resolved, Some(piston_direction));
         } else {
             // A move the collisions cut to nothing still ends in the check.
-            self.release_after_block_move(target);
+            self.release_after_block_move(target, Some(piston_direction));
         }
         with_piston_noclip(piston_direction, || {
             self.set_pushed_on_ground(target, limited, resolved);
@@ -1696,7 +1717,13 @@ impl Game<'_> {
         limit(deltas.moves.entry(body).or_default())
     }
 
-    fn apply_push(&mut self, gate: &mut MoveGate, target: MoveWho, movement: Vec3) {
+    fn apply_push(
+        &mut self,
+        gate: &mut MoveGate,
+        target: MoveWho,
+        movement: Vec3,
+        piston_direction: Option<Direction>,
+    ) {
         if gate.skipped() {
             return;
         }
@@ -1725,7 +1752,7 @@ impl Game<'_> {
                     entity.move_entity(gate, movement);
                     entity.id()
                 });
-                self.release_after_block_move(target);
+                self.release_after_block_move(target, piston_direction);
                 Some(id)
             }
         };
@@ -1741,7 +1768,7 @@ impl Game<'_> {
     /// anywhere, a stuck arrow or trident with nothing to collide with within
     /// 0.06 starts falling (`shouldFall`, `startFalling`). Its own tick only
     /// checks once the block at its position changes, a tick later.
-    fn release_after_block_move(&mut self, target: MoveWho) {
+    fn release_after_block_move(&mut self, target: MoveWho, piston_direction: Option<Direction>) {
         let MoveWho::Entity(handle) = target else {
             return;
         };
@@ -1755,7 +1782,13 @@ impl Game<'_> {
                 binding: self.collision,
                 subject: None,
             };
-            no_collision_empty(&mut scene, bounds)
+            // AbstractArrow.move calls shouldFall before moveEntityByPiston
+            // clears NOCLIP, even when the push was limited to zero.
+            let mut clear = || no_collision_empty(&mut scene, bounds);
+            match piston_direction {
+                Some(direction) => with_piston_noclip(direction, clear),
+                None => clear(),
+            }
         };
         with_entity_mut!(self, handle, entity => {
             entity.release_after_piston(no_block_collision)
@@ -2748,6 +2781,37 @@ mod h255_mob_piston_ground_tests {
             assert_eq!(stand.velocity, Vec3::ZERO, "and stopped the stand");
         });
     }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_spectral_arrow_under_two_moving_glass_blocks_falls_on_the_first_push() {
+        with_game(|game| {
+            let tick = |game: &mut Game<'_>| {
+                game.world.game_time += 1;
+                game.update_chunk_tickets();
+                game.tick_blocks().unwrap();
+                game.tick_creature_entities().unwrap();
+                game.tick_moving_pistons().unwrap();
+            };
+            assert!(game.run_command("setblock 3 210 4 piston[facing=east]"));
+            assert!(game.run_command("fill 4 210 4 5 210 4 white_stained_glass"));
+            assert!(game.run_command("summon spectral_arrow 4.99 208.7 4.5 {Motion:[0d,1.5d,0d]}"));
+            tick(game);
+            tick(game);
+            let arrow = &game.creatures.projectiles[0];
+            assert!(arrow.arrow.as_ref().unwrap().in_ground);
+
+            // In 26.4.1 the near glass pushes the arrow right under the far
+            // glass. Neither block holds it there during the same push.
+            assert!(game.run_command("setblock 2 210 4 redstone_block"));
+            tick(game);
+            let arrow = &game.creatures.projectiles[0];
+            assert!((arrow.position.x - 5.5).abs() < 1.0e-9);
+            assert!(!arrow.arrow.as_ref().unwrap().in_ground);
+            assert!(!arrow.stuck);
+        });
+    }
+
     /// `AbstractArrow.move` after a push the collisions cut to nothing: a stuck
     /// arrow with nothing within 0.06 of it starts falling all the same.
     #[test]
@@ -3433,6 +3497,7 @@ mod lid_push_tests {
                     position: [10.5, 200.0, 10.5],
                     velocity: [0.0; 3],
                     rotation: [0.0, 0.0],
+                    on_ground: false,
                     uuid: [9, 8, 7, 6],
                     base: Default::default(),
                     custom_name: None,
