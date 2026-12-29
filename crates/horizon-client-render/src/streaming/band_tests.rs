@@ -433,3 +433,53 @@ fn squares_and_single_columns_share_the_room_for_light() {
         }
     }
 }
+
+/// A region's jump grows the ticket map only once the server counts it. Its chunks wait for that,
+/// then are decorated in the order of the grown map.
+#[test]
+fn a_region_decorates_only_once_its_jump_is_counted() {
+    const RADIUS: i32 = 5;
+    let (from, to) = ((-33, 4), (-73, -27));
+    let generator = Arc::new(NotingGenerator::default());
+    let mut level = streamer(&generator, 3);
+    let mut region = level.fork();
+    region.move_players([(1, Some(from))].into_iter());
+    level.count_moves(std::iter::empty(), |_| false);
+
+    let mut world = World::new(BlockStateId(0), 0);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut update = |region: &mut Streaming| {
+        assert!(Instant::now() < deadline, "{:?}", region.stages());
+        region.move_players([(1, Some(to))].into_iter());
+        let _ = region.update(&mut world);
+        region.wait(Duration::from_millis(5));
+    };
+    (region.center, region.radius) = (to, RADIUS);
+    let generated = |region: &Streaming| region.protos.values().flatten().count();
+    // Long after chunks could be decorated: 9 together are enough.
+    let mut ticks = 0;
+    while ticks < 20 {
+        update(&mut region);
+        ticks += usize::from(generated(&region) > 100);
+    }
+    assert_eq!(*generator.decorations.lock().unwrap(), []);
+
+    level.count_moves(std::iter::empty(), |_| false);
+    assert_eq!(level.ticket_slots(), 16_384);
+    // The view is round: its corners do not come.
+    let inner = |at: i32| at - RADIUS + 2..=at + RADIUS - 2;
+    while !inner(to.0).all(|x| inner(to.1).all(|z| region.is_lit(x, z))) {
+        update(&mut region);
+    }
+    let mut ranks = DecorationOrder::default();
+    ranks.count_moves([(1, Some(from))].into_iter(), |_| false);
+    ranks.count_moves([(1, Some(to))].into_iter(), |_| false);
+    ranks.reassign(to, RADIUS, |_, _| false);
+    let decorations = generator.decorations.lock().unwrap();
+    for (i, &later) in decorations.iter().enumerate() {
+        for &earlier in decorations[..i].iter().filter(|&&key| overlap(key, later)) {
+            let rank = |key: Key| ranks.rank(key.0, key.1).unwrap_or(u64::MAX);
+            assert!(rank(earlier) <= rank(later), "{earlier:?} before {later:?}");
+        }
+    }
+}

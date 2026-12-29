@@ -126,8 +126,10 @@ impl DecorationOrder {
     /// An order of its own for another part of the same level, whose players and ticket map it
     /// shares.
     pub fn fork(&self) -> Self {
+        let tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
         Self {
             tickets: Arc::clone(&self.tickets),
+            batch: tickets.batches,
             ..Self::default()
         }
     }
@@ -175,6 +177,15 @@ impl DecorationOrder {
         self.ranked
             .as_ref()
             .is_some_and(|ranked| ranked.slots != tickets.slots_after(ranked.batch))
+    }
+
+    /// Whether the last [`Self::reassign`] stands: the moves that led to it are counted, and the
+    /// ticket map had the size it used. Chunks decorated sooner could come out of vanilla's order.
+    pub fn settled(&self) -> bool {
+        let tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
+        self.ranked.as_ref().is_none_or(|ranked| {
+            ranked.batch <= tickets.batches && ranked.slots == tickets.slots_after(ranked.batch)
+        })
     }
 
     /// Slots of `PlayerTicketTracker.toUpdateFromLevel` after the moves counted so far.
