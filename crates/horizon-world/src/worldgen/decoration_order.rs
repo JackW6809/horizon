@@ -55,30 +55,70 @@ struct Ranked {
     slots: u64,
 }
 
+/// Where a player is, and the chunk their tickets are at: a teleport leaves those behind until the
+/// client confirms it.
+#[derive(Clone, Copy)]
+pub struct PlayerChunks {
+    pub at: (i32, i32),
+    pub tickets: (i32, i32),
+}
+
+impl From<(i32, i32)> for PlayerChunks {
+    fn from(at: (i32, i32)) -> Self {
+        Self { at, tickets: at }
+    }
+}
+
 /// A level's players and what their moves made of its ticket map.
 #[derive(Default)]
 struct PlayerTickets {
-    /// The chunk each player was in last ([`DecorationOrder::move_players`]).
-    players: FxHashMap<u32, (i32, i32)>,
-    /// The chunks with a player when moves were counted last, sorted, each once.
+    /// The chunks of each player last ([`DecorationOrder::move_players`]).
+    players: FxHashMap<u32, PlayerChunks>,
+    /// The chunks with a player's tickets when moves were counted last, sorted, each once.
     counted: Vec<(i32, i32)>,
+    /// Slots of `PlayerTicketTracker.toUpdateFromLevel`, once above [`TICKET_SET_CAPACITY`]. It is
+    /// only ever `clear`ed, so it never shrinks.
+    capacity: u64,
     /// How many batches of moves were counted: one a tick.
     batches: u64,
-    /// The batches that grew `PlayerTicketTracker.toUpdateFromLevel`, and its slots from then on.
-    /// The map is only ever `clear`ed, so it never shrinks.
+    /// The batches that changed the slots areas are ranked with, and those slots from then on: the
+    /// map's, or what it will have once the teleports under way are confirmed. The area around a
+    /// teleport's end is loaded, and so ranked, before that.
     sizes: Vec<(u64, u64)>,
 }
 
 impl PlayerTickets {
-    fn place(&mut self, players: impl Iterator<Item = (u32, Option<(i32, i32)>)>) {
-        for (player, chunk) in players {
-            match chunk {
-                Some(chunk) => self.players.insert(player, chunk),
+    fn place(&mut self, players: impl Iterator<Item = (u32, Option<impl Into<PlayerChunks>>)>) {
+        for (player, chunks) in players {
+            match chunks {
+                Some(chunks) => self.players.insert(player, chunks.into()),
                 None => self.players.remove(&player),
             };
         }
     }
 
+    fn slots(&self) -> u64 {
+        self.capacity.max(TICKET_SET_CAPACITY)
+    }
+
+    /// The chunks `of` the players, sorted, each once.
+    fn chunks(&self, of: impl Fn(&PlayerChunks) -> (i32, i32)) -> Vec<(i32, i32)> {
+        let mut chunks: Vec<_> = self.players.values().map(of).collect();
+        chunks.sort_unstable();
+        chunks.dedup();
+        chunks
+    }
+
+    /// The map's slots once the tickets counted last have moved to `now`.
+    fn slots_with(&self, now: &[(i32, i32)]) -> u64 {
+        let slots = self.slots();
+        if *now == *self.counted {
+            return slots;
+        }
+        grown_capacity(slots, changed_chunks(&self.counted, now, slots / 4 * 3))
+    }
+
+    /// The slots an area is ranked with after `batch`.
     fn slots_after(&self, batch: u64) -> u64 {
         let size = self.sizes.iter().rfind(|size| size.0 <= batch);
         size.map_or(TICKET_SET_CAPACITY, |size| size.1)
@@ -136,7 +176,10 @@ impl DecorationOrder {
 
     /// Where the players of a part of the level with a thread of its own are now (None: not in the
     /// level), given at each of its ticks. The next [`Self::count_moves`] counts it.
-    pub fn move_players(&mut self, here: impl Iterator<Item = (u32, Option<(i32, i32)>)>) {
+    pub fn move_players(
+        &mut self,
+        here: impl Iterator<Item = (u32, Option<impl Into<PlayerChunks>>)>,
+    ) {
         let mut tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
         tickets.place(here);
         self.batch = tickets.batches + 1;
@@ -147,7 +190,7 @@ impl DecorationOrder {
     /// and `gone` says which of the others have left the level.
     pub fn count_moves(
         &mut self,
-        here: impl Iterator<Item = (u32, Option<(i32, i32)>)>,
+        here: impl Iterator<Item = (u32, Option<impl Into<PlayerChunks>>)>,
         gone: impl Fn(u32) -> bool,
     ) {
         let mut tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
@@ -155,17 +198,13 @@ impl DecorationOrder {
         tickets.place(here);
         tickets.batches += 1;
         self.batch = tickets.batches;
-        let mut now: Vec<_> = tickets.players.values().copied().collect();
-        now.sort_unstable();
-        now.dedup();
-        if now != tickets.counted {
-            let slots = tickets.slots_after(self.batch);
-            let changed = changed_chunks(&tickets.counted, &now, slots / 4 * 3);
-            let grown = grown_capacity(slots, changed);
-            if grown != slots {
-                tickets.sizes.push((self.batch, grown));
-            }
-            tickets.counted = now;
+        let expected = tickets.slots_with(&tickets.chunks(|player| player.at));
+        let now = tickets.chunks(|player| player.tickets);
+        tickets.capacity = tickets.slots_with(&now);
+        tickets.counted = now;
+        let slots = expected.max(tickets.capacity);
+        if slots != tickets.slots_after(self.batch) {
+            tickets.sizes.push((self.batch, slots));
         }
     }
 
@@ -191,7 +230,7 @@ impl DecorationOrder {
     /// Slots of `PlayerTicketTracker.toUpdateFromLevel` after the moves counted so far.
     pub fn ticket_slots(&self) -> u64 {
         let tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
-        tickets.slots_after(tickets.batches)
+        tickets.slots()
     }
 
     /// Rank a chunk that no ticket reached (forced or extra areas), after
@@ -719,6 +758,32 @@ mod tests {
         }
     }
 
+    const NOBODY: std::iter::Empty<(u32, Option<PlayerChunks>)> = std::iter::empty();
+
+    /// A teleport moves the tickets once it is confirmed. Its end is ranked before that, as it will
+    /// be then; one taken back unconfirmed has moved nothing.
+    #[test]
+    fn an_unconfirmed_teleport_does_not_grow_the_ticket_map() {
+        let (from, to) = ((-33, 4), (-73, -27));
+        let mut order = DecorationOrder::default();
+        let mut tick = |at, tickets| {
+            order.count_moves(
+                [(1, Some(PlayerChunks { at, tickets }))].into_iter(),
+                |_| false,
+            );
+            order.reassign(at, 8, |_, _| false);
+            // Vanilla's order at `to` after this jump; 8192 slots reverse the pair.
+            let rank = |dx, dz| order.rank(to.0 + dx, to.1 + dz);
+            (order.ticket_slots(), rank(-2, 0) < rank(0, 2))
+        };
+        tick(from, from);
+        assert_eq!(tick(to, from), (8192, true));
+        assert_eq!(tick(from, from).0, 8192);
+        assert_eq!(tick(to, from), (8192, true));
+        assert_eq!(tick(to, to), (16_384, true));
+        assert!(order.settled());
+    }
+
     /// Two parts of a level move a player each in one tick, in either order. Trading places moves
     /// nobody far; a jump does, and is ranked again once it is counted.
     #[test]
@@ -734,7 +799,7 @@ mod tests {
                     parts[part].move_players([(part as u32, Some(chunk))].into_iter());
                     parts[part].reassign(chunk, 8, |_, _| false);
                 }
-                level.count_moves(std::iter::empty(), |_| false);
+                level.count_moves(NOBODY, |_| false);
                 (level.ticket_slots(), [0, 1].map(|p| parts[p].outgrown()))
             };
             // One after the other, so that joining does not grow the map either.

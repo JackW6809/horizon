@@ -4,6 +4,7 @@
 //! area on the server both are empty, without allocating.
 use super::{Game, LanHost};
 use horizon_client::ticket_levels::ViewedTicket;
+use horizon_world::worldgen::decoration_order::PlayerChunks;
 
 impl LanHost {
     pub(in crate::game) fn staff_vanished(&self, uuid: u128) -> bool {
@@ -17,17 +18,21 @@ impl LanHost {
         })
     }
 
-    /// Every guest by connection, with their chunk if they load the level in place
+    /// Every guest by connection, with their chunks if they load the level in place
     /// ([`Self::loading_chunks`], without a mod's view centre).
     pub(in crate::game) fn loading_players(
         &self,
         rule: bool,
-    ) -> impl Iterator<Item = (u32, Option<(i32, i32)>)> {
+    ) -> impl Iterator<Item = (u32, Option<PlayerChunks>)> {
         self.hub.guests.simulation_iter().map(move |g| {
             let loads = self.hub.watches(g)
                 && (crate::game::game_mode::loads_chunks(rule, g.spectator())
                     || self.staff_vanished(g.uuid));
-            (g.conn, loads.then(|| g.chunk()))
+            let chunks = || PlayerChunks {
+                at: g.chunk(),
+                tickets: g.ticket_chunk(),
+            };
+            (g.conn, loads.then(chunks))
         })
     }
 }

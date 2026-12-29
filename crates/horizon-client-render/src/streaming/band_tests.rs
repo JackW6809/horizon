@@ -444,7 +444,7 @@ fn a_region_decorates_only_once_its_jump_is_counted() {
     let mut level = streamer(&generator, 3);
     let mut region = level.fork();
     region.move_players([(1, Some(from))].into_iter());
-    level.count_moves(std::iter::empty(), |_| false);
+    level.count_moves(std::iter::empty::<(u32, Option<Key>)>(), |_| false);
 
     let mut world = World::new(BlockStateId(0), 0);
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -464,7 +464,7 @@ fn a_region_decorates_only_once_its_jump_is_counted() {
     }
     assert_eq!(*generator.decorations.lock().unwrap(), []);
 
-    level.count_moves(std::iter::empty(), |_| false);
+    level.count_moves(std::iter::empty::<(u32, Option<Key>)>(), |_| false);
     assert_eq!(level.ticket_slots(), 16_384);
     // The view is round: its corners do not come.
     let inner = |at: i32| at - RADIUS + 2..=at + RADIUS - 2;
@@ -499,13 +499,14 @@ fn a_region_loads_a_chunk_at_once_while_its_jump_is_not_counted() {
     let _ = region.update(&mut world);
     assert!(!region.decoration_order.settled());
     assert!(region.load_full_chunk(&mut world, (1000, 0)));
+    // Outside the view, or it could be ready already.
     let mut step = PumpColumn::Progress;
     assert_eq!(
-        region.begin_full_column(&mut world, (1002, 0)),
+        region.begin_full_column(&mut world, (1010, 0)),
         FullColumnStart::Loading
     );
     while step == PumpColumn::Progress {
-        step = region.pump_column(&mut world, (1002, 0));
+        step = region.pump_column(&mut world, (1010, 0));
     }
     assert_eq!(step, PumpColumn::Ready);
 }

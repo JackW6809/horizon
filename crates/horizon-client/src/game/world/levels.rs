@@ -2323,7 +2323,8 @@ impl Game<'_> {
             .collect();
         for dim in left {
             if let Some(parked) = self.levels.parked.get_mut(&dim) {
-                parked.streaming.count_moves(std::iter::empty(), |_| true);
+                let nobody = std::iter::empty::<(u32, Option<(i32, i32)>)>();
+                parked.streaming.count_moves(nobody, |_| true);
             }
         }
     }

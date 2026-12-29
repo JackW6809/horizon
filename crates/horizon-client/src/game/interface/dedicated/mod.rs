@@ -5330,6 +5330,31 @@ mod tests {
         });
     }
 
+    /// The tickets stay where a teleport left from until the client confirms it.
+    #[test]
+    #[ignore = "daily"]
+    fn a_teleport_moves_the_tickets_once_it_is_confirmed() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let mut tick = |x: f64, held: Option<(i32, i32)>| {
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                for conn in [12, 13] {
+                    hub.update_guest(conn, |guest| {
+                        guest.position[0] = x;
+                        guest.held_ticket_chunk = held;
+                    })
+                    .unwrap();
+                }
+                game.update_dedicated_streaming();
+                (game.streaming.center.0, game.streaming.ticket_slots())
+            };
+            assert_eq!(tick(8.0, None), (0, 8192));
+            assert_eq!(tick(16_008.0, Some((0, 0))), (1000, 8192));
+            assert_eq!(tick(8.0, Some((0, 0))), (0, 8192));
+            assert_eq!(tick(16_008.0, Some((0, 0))), (1000, 8192));
+            assert_eq!(tick(16_008.0, None), (1000, 16_384));
+        });
+    }
+
     /// Nothing ticks a level its last player left, which still has to notice that they are gone.
     #[test]
     #[ignore = "daily"]

@@ -18,7 +18,7 @@ use crate::{
 use horizon_core::biome::BiomeZoom;
 use horizon_core::chunk_alias::LevelAlias;
 use horizon_threads::jobs::{Class, PerWorker, Rank, Registration, Source};
-use horizon_world::worldgen::decoration_order::DecorationOrder;
+use horizon_world::worldgen::decoration_order::{DecorationOrder, PlayerChunks};
 use smallvec::SmallVec;
 use std::{
     collections::{BinaryHeap, HashSet, VecDeque},
@@ -4619,13 +4619,16 @@ impl Streaming {
         self.ranges().in_range(x, z, margin)
     }
     /// See [`DecorationOrder::move_players`].
-    pub fn move_players(&mut self, here: impl Iterator<Item = (u32, Option<(i32, i32)>)>) {
+    pub fn move_players(
+        &mut self,
+        here: impl Iterator<Item = (u32, Option<impl Into<PlayerChunks>>)>,
+    ) {
         self.decoration_order.move_players(here);
     }
     /// See [`DecorationOrder::count_moves`].
     pub fn count_moves(
         &mut self,
-        here: impl Iterator<Item = (u32, Option<(i32, i32)>)>,
+        here: impl Iterator<Item = (u32, Option<impl Into<PlayerChunks>>)>,
         gone: impl Fn(u32) -> bool,
     ) {
         self.decoration_order.count_moves(here, gone);
