@@ -295,21 +295,17 @@ impl SaveDir {
             Err(errors.join("; ").into())
         }
     }
-    /// Takes out the stand-ins that would go over a record that did not read
-    /// ([`Self::loaded`]), with their POI. A deletion goes through.
+    /// Takes out the stand-ins ([`Chunk::stand_in`]) that would go over a record that did not
+    /// read, with their POI.
     fn hold_back_unread(
         &self,
         records: &mut Vec<((i32, i32), Record, Option<PersistCallback>)>,
         poi: &mut Vec<Record>,
     ) {
-        let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
         let mut snapshots = std::mem::take(poi).into_iter();
         let mut kept = Vec::new();
         records.retain(|((x, z), record, _)| {
             let snapshot = snapshots.next();
-            if record.deletes() {
-                unread.remove(&(*x, *z));
-            }
             // It tells for itself: a chunk that was there before a failed read is the player's
             // own, and a stand-in stays one when a later read gets the record.
             let keep = match record {
@@ -324,7 +320,6 @@ impl SaveDir {
             }
             keep
         });
-        drop(unread);
         for (x, z) in kept {
             self.report_held_back(x, z);
         }

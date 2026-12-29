@@ -4102,8 +4102,6 @@ pub struct SaveDir {
     block_entities: Arc<block_entity_cache::BlockEntityCache>,
     /// Chunks whose entity record is damaged and not copied yet ([`damaged_entities`]).
     damaged_entities: Arc<damaged_entities::Marks>,
-    /// Chunks that may be whole on disk but did not load as terrain ([`Self::loaded`]).
-    unread: Mutex<HashSet<(i32, i32)>>,
     /// Chunks whose entity record this folder knows holds entities. An empty
     /// save writes no record, and a delete of a record that was never written
     /// changes nothing, so [`Self::write_entities`] queues a delete only for a
@@ -4389,7 +4387,6 @@ impl SaveDir {
             section_palettes: section_nbt::new_budget(),
             block_entities: Arc::default(),
             damaged_entities: Default::default(),
-            unread: Default::default(),
             entity_records: Default::default(),
             entity_edits: Default::default(),
             together: Default::default(),
@@ -4893,27 +4890,6 @@ impl SaveDir {
                 }
             })
     }
-    /// What loading the terrain of `x, z` gave. A record that did not read but may be whole is
-    /// remembered: it can read again by the time a proto chunk is made for it, which is then
-    /// still a stand-in ([`Chunk::stand_in`]). Only the loads that make a column count, not a
-    /// structure search or far terrain.
-    fn loaded<T>(&self, x: i32, z: i32, read: std::result::Result<Option<T>, Unread>) -> Option<T> {
-        let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
-        match &read {
-            Ok(Some(_)) => {
-                unread.remove(&(x, z));
-            }
-            Err(Unread { whole: true }) if self.backend.is_none() => {
-                unread.insert((x, z));
-            }
-            _ => {}
-        }
-        read.ok().flatten()
-    }
-    fn is_unread(&self, x: i32, z: i32) -> bool {
-        let unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
-        unread.contains(&(x, z))
-    }
     fn intern_record_fluids(&self, folder: &str, root: &NamedTag) {
         if self.trusted_fluid_load && folder == "region" {
             intern_saved_fluids(root);
@@ -5219,7 +5195,8 @@ impl SaveDir {
     ) -> Option<SavedProto> {
         self.try_load_proto(x, z, registry, biomes).ok().flatten()
     }
-    /// `load_proto`, telling a chunk not saved as a proto chunk from a read that failed.
+    /// `load_proto`, telling a chunk not saved as a proto chunk from a read that failed. A full
+    /// chunk is the second: a proto chunk is only asked for when loading it failed before.
     fn try_load_proto(
         &self,
         x: i32,
@@ -5233,6 +5210,9 @@ impl SaveDir {
         let tables = self.tables.get().map(|t| &**t);
         let Some(mut proto) = decode_proto(&root, registry, biomes, tables, self.shape.column())
         else {
+            if self.backend.is_none() && self.decode_full_chunk(&root, registry, biomes).is_some() {
+                return Err(Unread { whole: true });
+            }
             if self.backend.is_some()
                 && root
                     .tag
@@ -9177,16 +9157,22 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
         })
     }
     fn load(&self, x: i32, z: i32) -> Option<Chunk> {
+        self.load_again(x, z).0
+    }
+    fn load_again(&self, x: i32, z: i32) -> (Option<Chunk>, bool) {
         self.save
             .tables
             .get_or_init(|| Arc::new(SaveTables::new(&self.registry)));
         let read = (self.save).try_load(x, z, self.registry.registry, &self.biomes);
-        let mut chunk = self.save.loaded(x, z, read)?;
+        let unread = matches!(&read, Err(Unread { whole: true })) && self.save.backend.is_none();
+        let Some(mut chunk) = read.ok().flatten() else {
+            return (None, unread);
+        };
         for s in &mut chunk.sections {
             Arc::make_mut(s).compact();
         }
         self.save.read_chunk_entities(&mut chunk);
-        Some(chunk)
+        (Some(chunk), false)
     }
     fn read_entities(&self, chunk: &mut Chunk) {
         self.save.read_chunk_entities(chunk);
@@ -9231,10 +9217,10 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
     }
     fn proto(&self, worker: &mut G::Worker, x: i32, z: i32) -> crate::streaming::Proto {
         let read = (self.save).try_load_proto(x, z, self.registry.registry, &self.biomes);
-        let unread = matches!(&read, Err(Unread { whole: true })) && self.save.backend.is_none();
-        let saved = self.save.loaded(x, z, read);
-        // Of this attempt, not of the position: another streamer's read says nothing about it.
-        let stand_in = unread || (saved.is_none() && self.save.is_unread(x, z));
+        // Of this attempt, not of the position: another read, before or in another streamer, says
+        // nothing about it.
+        let stand_in = matches!(&read, Err(Unread { whole: true })) && self.save.backend.is_none();
+        let saved = read.ok().flatten();
         // A saved proto chunk resumes where it was saved, as vanilla's does.
         // A record from another slot (a copied region file) is laid over this slot's own terrain.
         let mut proto = saved

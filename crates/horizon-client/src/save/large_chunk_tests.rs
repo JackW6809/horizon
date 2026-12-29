@@ -189,19 +189,40 @@ fn a_stand_in_is_not_written_over_a_record_that_may_be_whole() {
         assert!(fs::read(&external).unwrap() == written, "written over");
     }
 
-    // Two streamers at once: what one could not read says nothing about the other's.
+    // Loading fails, then the record reads again before a chunk is generated for it.
     let world = open();
-    let read = world.proto(&mut (), 20, 20);
     block();
-    let unread = world.proto(&mut (), 20, 20);
+    assert!(world.load(20, 20).is_none());
     unblock();
+    let late = world.proto(&mut (), 20, 20);
+    assert!(world.finish(late).stand_in);
+
+    // Looking once more for what another streamer saved, before a generated chunk is used.
+    let world = open();
+    block();
+    assert!(matches!(world.load_again(20, 20), (None, true)));
+    unblock();
+    assert!(matches!(world.load_again(20, 20), (Some(_), false)));
+    assert!(matches!(world.load_again(3, 3), (None, false)));
+
+    // Where nothing was ever saved, only the attempt that could not tell is a stand-in: not one
+    // after it, or in another streamer at the same time.
+    let (region, region_aside) = (folder.join("r.0.0.mca"), folder.join("region"));
+    let world = open();
+    fs::rename(&region, &region_aside).unwrap();
+    fs::create_dir(&region).unwrap();
+    assert!(world.load(3, 3).is_none());
+    let unread = world.proto(&mut (), 3, 3);
+    fs::remove_dir(&region).unwrap();
+    fs::rename(&region_aside, &region).unwrap();
+    assert!(world.load(3, 3).is_none());
+    let read = world.proto(&mut (), 3, 3);
     let finish = |proto| {
         let mut chunk = world.finish(proto);
         world.read_entities(&mut chunk);
         chunk
     };
     assert!(!finish(read).stand_in, "marked by the other's failed read");
-    assert!(world.load(20, 20).is_some());
     assert!(finish(unread).stand_in, "cleared by the other's read");
 
     for (later, name) in [
