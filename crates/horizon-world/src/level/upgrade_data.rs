@@ -8,7 +8,11 @@ use super::{
     query::{axis_of, clockwise},
     update::rel,
 };
-use crate::{fluid::FluidKind, registry::BlockStateId};
+use crate::{
+    datafix::dynamic::{Number, as_number},
+    fluid::FluidKind,
+    registry::BlockStateId,
+};
 use horizon_core::{
     geometry::{Axis, Direction},
     nbt::Tag,
@@ -46,13 +50,17 @@ pub struct UpgradeData {
     fluid_ticks: Vec<SavedTick>,
 }
 
+/// `Codec.INT`: any number, cut toward zero.
 fn int(tag: Option<&Tag>) -> Option<i32> {
-    match tag? {
-        Tag::Byte(v) => Some(i32::from(*v)),
-        Tag::Short(v) => Some(i32::from(*v)),
-        Tag::Int(v) => Some(*v),
-        Tag::Long(v) => Some(*v as i32),
-        _ => None,
+    as_number(tag?).map(Number::int_value)
+}
+
+/// `CompoundTag.getIntOr(name, 0)`: any number, rounded down.
+fn floored(tag: Option<&Tag>) -> i32 {
+    match tag.and_then(as_number) {
+        Some(Number::Float(v)) => v.floor() as i32,
+        Some(Number::Double(v)) => v.floor() as i32,
+        number => number.map_or(0, Number::int_value),
     }
 }
 
@@ -85,8 +93,10 @@ impl UpgradeData {
         let mut indices = Vec::new();
         if let Some(Tag::Compound(sections)) = tag.get("Indices") {
             for (key, value) in sections {
-                if let (Ok(section), Tag::IntArray(values)) =
-                    (key.to_string_lossy().parse::<usize>(), value)
+                let key = key.to_string_lossy();
+                // Vanilla looks up `String.valueOf(section)`: "01" and "+1" are none.
+                if let (Ok(section), Tag::IntArray(values)) = (key.parse::<usize>(), value)
+                    && section.to_string() == key
                 {
                     indices.push((section, values.clone()));
                 }
@@ -94,7 +104,7 @@ impl UpgradeData {
         }
         indices.sort_unstable();
         Self {
-            sides: int(tag.get("Sides")).unwrap_or(0) as u8,
+            sides: floored(tag.get("Sides")) as u8,
             indices,
             block_ticks: saved_ticks(tag.get("neighbor_block_ticks")),
             fluid_ticks: saved_ticks(tag.get("neighbor_fluid_ticks")),
