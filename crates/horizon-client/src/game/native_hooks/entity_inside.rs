@@ -823,27 +823,31 @@ mod sweep_tests {
     #[test]
     #[ignore = "daily"]
     fn a_killing_write_stops_the_items_flush() {
-        let part = InsidePart {
-            kill_after: Some(0),
-            ..InsidePart::default()
-        };
-        let mods = install_inside_mod("inside-item-kill", &part);
-        mod_platform::testing::with_mods(mods, || {
-            crate::game::native_entity_refs::tests::with_game(|game| {
-                let _ = horizon_client::block_contact::HOOKS.set(super::BLOCK_CONTACT_HOOKS);
-                let mut item = item_at_blocks(game);
-                let before = item.velocity.x;
-                horizon_client::block_contact::in_level(Some("minecraft:overworld"), || {
-                    game.sweep_item_inside(&mut item);
+        // An item loaded with `Health` 0 takes the effects up to its first hit too.
+        for health in [5, 0] {
+            let part = InsidePart {
+                kill_after: Some(1),
+                ..InsidePart::default()
+            };
+            let mods = install_inside_mod("inside-item-kill", &part);
+            mod_platform::testing::with_mods(mods, || {
+                crate::game::native_entity_refs::tests::with_game(|game| {
+                    let _ = horizon_client::block_contact::HOOKS.set(super::BLOCK_CONTACT_HOOKS);
+                    let mut item = item_at_blocks(game);
+                    item.health = health;
+                    let before = item.velocity.x;
+                    horizon_client::block_contact::in_level(Some("minecraft:overworld"), || {
+                        game.sweep_item_inside(&mut item);
+                    });
+                    assert_eq!(part.contacts.lock().unwrap().len(), 2);
+                    assert!(item.destroyed, "the killing write applied");
+                    assert!(
+                        (item.velocity.x - before - 0.5).abs() < 1e-9,
+                        "only the push before the destruction applies"
+                    );
                 });
-                assert_eq!(part.contacts.lock().unwrap().len(), 2);
-                assert!(item.health <= 0, "the killing write applied");
-                assert!(
-                    (item.velocity.x - before).abs() < 1e-9,
-                    "the writes after the destruction never apply"
-                );
             });
-        });
+        }
     }
 
     /// A panicking part inside the item batch: the staged fire contains it, the
