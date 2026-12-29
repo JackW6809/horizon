@@ -1286,7 +1286,7 @@ mod styled_name_model_tests {
 
     /// The record of (0, 0) holds 24 diamonds but did not read, so an empty chest stands in for
     /// it. Saving that one with a readable neighbour keeps the record and what was last told of it,
-    /// and saves and tells the neighbour's 24.
+    /// and saves and tells the neighbour's 24. A sword put in the stand-in is gone once it unloads.
     #[test]
     #[ignore = "daily"]
     fn provenance_a_stand_in_is_not_told_as_saved_but_its_neighbour_is() {
@@ -1328,7 +1328,20 @@ mod styled_name_model_tests {
                 put(game, (0, 0), 0);
                 put(game, (1, 0), 24);
                 if departing {
+                    let chest = game.world.block_entities.get_mut(&at((0, 0))).unwrap();
+                    chest.slots_mut()[1] = Some(ItemStack::new("minecraft:diamond_sword", 1));
+                    let held = game.collect_chunk_provenance(keys).unwrap();
+                    game.publish_provenance_census(Pass::Load, &held);
+                    let sword = (held[0].1.iter())
+                        .find(|held| held.item.as_ref() == "minecraft:diamond_sword")
+                        .unwrap();
+                    let live = |sink: &dyn horizon_core::provenance::Sink| {
+                        let trace = horizon_core::provenance::Query::Trace(sword.id);
+                        sink.query(0, &trace).lines[0].contains("missing=None")
+                    };
+                    assert!(live(&*sink));
                     assert!(game.save_departing_chunk_keys(&keys));
+                    assert!(!live(&*sink), "still told as kept");
                 } else {
                     game.save_level(true).unwrap();
                     let held = game.collect_chunk_provenance(keys).unwrap();

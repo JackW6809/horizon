@@ -244,6 +244,15 @@ impl Game<'_> {
         });
     }
 
+    /// Empties the stand-ins of a census of chunks that unload: nothing keeps what they hold.
+    pub(in crate::game) fn empty_stand_ins(&self, census: &mut ChunkProvenance) {
+        for (place, held) in census {
+            if matches!(*place, Place::Chunk { cx, cz, .. } if self.is_stand_in((cx, cz))) {
+                held.clear();
+            }
+        }
+    }
+
     pub(in crate::game) fn publish_provenance_census(
         &self,
         pass: Pass,

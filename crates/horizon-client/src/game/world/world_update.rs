@@ -799,7 +799,8 @@ impl Game<'_> {
                 });
             }
         }
-        if let Some(census) = census {
+        if let Some(mut census) = census {
+            self.empty_stand_ins(&mut census);
             self.publish_provenance_census(Pass::Unload, &census);
         }
         ok
