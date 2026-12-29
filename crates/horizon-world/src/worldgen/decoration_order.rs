@@ -76,15 +76,15 @@ struct PlayerTickets {
     players: FxHashMap<u32, PlayerChunks>,
     /// The chunks with a player's tickets when moves were counted last, sorted, each once.
     counted: Vec<(i32, i32)>,
-    /// Slots of `PlayerTicketTracker.toUpdateFromLevel`, once above [`TICKET_SET_CAPACITY`]. It is
-    /// only ever `clear`ed, so it never shrinks.
-    capacity: u64,
+    /// The batch that brought tickets to each of `counted`.
+    arrived: FxHashMap<(i32, i32), u64>,
     /// How many batches of moves were counted: one a tick.
     batches: u64,
-    /// The batches that changed the slots areas are ranked with, and those slots from then on: the
-    /// map's, or what it will have once the teleports under way are confirmed. The area around a
-    /// teleport's end is loaded, and so ranked, before that.
+    /// The batches that grew `PlayerTicketTracker.toUpdateFromLevel`, and its slots from then on.
+    /// It is only ever `clear`ed, so it never shrinks.
     sizes: Vec<(u64, u64)>,
+    /// The slots it will have once the teleports under way are confirmed, as things stand.
+    expected: u64,
 }
 
 impl PlayerTickets {
@@ -98,7 +98,7 @@ impl PlayerTickets {
     }
 
     fn slots(&self) -> u64 {
-        self.capacity.max(TICKET_SET_CAPACITY)
+        self.slots_after(u64::MAX)
     }
 
     /// The chunks `of` the players, sorted, each once.
@@ -118,7 +118,20 @@ impl PlayerTickets {
         grown_capacity(slots, changed_chunks(&self.counted, now, slots / 4 * 3))
     }
 
-    /// The slots an area is ranked with after `batch`.
+    /// The slots to rank the area around `center` with, which the moves of `batch` led to. A
+    /// teleport's end is loaded, and so ranked, before its tickets arrive: with the slots expected
+    /// then, until they do.
+    fn slots_for(&self, center: (i32, i32), batch: u64) -> u64 {
+        match self.arrived.get(&center) {
+            Some(&arrived) => self.slots_after(batch.max(arrived)),
+            None if self.players.values().any(|player| player.at == center) => {
+                self.expected.max(TICKET_SET_CAPACITY)
+            }
+            None => self.slots_after(batch),
+        }
+    }
+
+    /// The slots after `batch`.
     fn slots_after(&self, batch: u64) -> u64 {
         let size = self.sizes.iter().rfind(|size| size.0 <= batch);
         size.map_or(TICKET_SET_CAPACITY, |size| size.1)
@@ -147,7 +160,7 @@ impl DecorationOrder {
         let again = again.filter(|r| (r.center, r.radius) == (center, radius));
         let batch = again.map_or(self.batch, |ranked| ranked.batch);
         let tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
-        let slots = tickets.slots_after(batch);
+        let slots = tickets.slots_for(center, batch);
         drop(tickets);
         self.ranked = Some(Ranked {
             center,
@@ -198,24 +211,29 @@ impl DecorationOrder {
         tickets.place(here);
         tickets.batches += 1;
         self.batch = tickets.batches;
-        let expected = tickets.slots_with(&tickets.chunks(|player| player.at));
         let now = tickets.chunks(|player| player.tickets);
-        tickets.capacity = tickets.slots_with(&now);
-        tickets.counted = now;
-        let slots = expected.max(tickets.capacity);
-        if slots != tickets.slots_after(self.batch) {
+        let slots = tickets.slots_with(&now);
+        if slots != tickets.slots() {
             tickets.sizes.push((self.batch, slots));
         }
+        tickets
+            .arrived
+            .retain(|chunk, _| now.binary_search(chunk).is_ok());
+        for &chunk in &now {
+            tickets.arrived.entry(chunk).or_insert(self.batch);
+        }
+        tickets.counted = now;
+        tickets.expected = tickets.slots_with(&tickets.chunks(|player| player.at));
     }
 
-    /// Whether the moves that led to the last [`Self::reassign`] have grown the ticket map since,
-    /// as they can in a part of a level that ranks before they are counted: the same area is then
-    /// to be ranked again. Other moves leave queued tickets as they are.
+    /// Whether the last [`Self::reassign`] used another size than the ticket map had after the moves
+    /// that led to it, as it can before they are counted or a teleport is confirmed: the same area
+    /// is then to be ranked again. Other moves leave queued tickets as they are.
     pub fn outgrown(&self) -> bool {
         let tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
         self.ranked
             .as_ref()
-            .is_some_and(|ranked| ranked.slots != tickets.slots_after(ranked.batch))
+            .is_some_and(|ranked| ranked.slots != tickets.slots_for(ranked.center, ranked.batch))
     }
 
     /// Whether the last [`Self::reassign`] stands: the moves that led to it are counted, and the
@@ -223,7 +241,8 @@ impl DecorationOrder {
     pub fn settled(&self) -> bool {
         let tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
         self.ranked.as_ref().is_none_or(|ranked| {
-            ranked.batch <= tickets.batches && ranked.slots == tickets.slots_after(ranked.batch)
+            ranked.batch <= tickets.batches
+                && ranked.slots == tickets.slots_for(ranked.center, ranked.batch)
         })
     }
 
@@ -782,6 +801,38 @@ mod tests {
         assert_eq!(tick(to, from), (8192, true));
         assert_eq!(tick(to, to), (16_384, true));
         assert!(order.settled());
+    }
+
+    /// What counts for a teleport's end is the map once its own tickets arrive there, whatever was
+    /// expected before: players who trade places grow it if they confirm one after the other, and
+    /// another's jump grows it only once that one is confirmed.
+    #[test]
+    fn a_confirmed_teleport_is_ranked_again_if_it_found_another_size() {
+        // Each player's chunk and the end of their teleport, the first one's being ranked.
+        for (first, second, expected, found) in [
+            (((0, 0), (1020, 0)), ((1000, 0), (0, 0)), 8192, 16_384),
+            (((0, 0), (20, 0)), ((1000, 0), (2000, 0)), 32_768, 8192),
+        ] {
+            let mut order = DecorationOrder::default();
+            let count = |order: &mut DecorationOrder, first, second: Option<PlayerChunks>| {
+                order.count_moves([(1, Some(first)), (2, second)].into_iter(), |_| false);
+            };
+            let on_the_way = |(tickets, at)| PlayerChunks { at, tickets };
+            count(&mut order, first.0.into(), None);
+            count(&mut order, first.0.into(), Some(second.0.into()));
+            assert_eq!(order.ticket_slots(), 8192);
+            count(&mut order, on_the_way(first), Some(on_the_way(second)));
+            order.reassign(first.1, 8, |_, _| false);
+            let slots = |order: &DecorationOrder| order.ranked.as_ref().unwrap().slots;
+            assert_eq!((slots(&order), order.settled()), (expected, true));
+            count(&mut order, first.1.into(), Some(on_the_way(second)));
+            assert_eq!((order.ticket_slots(), order.outgrown()), (found, true));
+            order.reassign(first.1, 8, |_, _| false);
+            assert_eq!((slots(&order), order.settled()), (found, true));
+            // The other's confirmation comes too late to matter here.
+            count(&mut order, first.1.into(), Some(second.1.into()));
+            assert_eq!((slots(&order), order.settled()), (found, true));
+        }
     }
 
     /// Two parts of a level move a player each in one tick, in either order. Trading places moves
