@@ -3584,7 +3584,9 @@ impl Game<'_> {
                 .flat_map(|(_, set)| set.games.iter())
                 .any(|slot| slot.players.iter().any(|p| p.conn == conn))
         };
-        let gone = |conn| !host.hub.away.contains(&conn) || elsewhere(conn);
+        // One who disconnects in a region stays `away`, and only the shared roster drops them.
+        let left = |conn| !host.hub.lan.shared.roster_has(conn);
+        let gone = |conn| !host.hub.away.contains(&conn) || left(conn) || elsewhere(conn);
         let here = host.loading_players(self.spectators_generate_chunks());
         if self.regions.link.is_some() {
             self.streaming.move_players(here);
@@ -5353,6 +5355,37 @@ mod tests {
         });
     }
 
+    /// Take the two guests out of the server's game as a region does. What is returned holds them.
+    fn lend_both_guests(game: &mut crate::game::Game<'_>) -> impl Sized + use<> {
+        game.lan.as_ref().unwrap().hub.publish_roster();
+        [12, 13].map(|conn| {
+            let kit = game.take_player_kit(conn, game.dim).unwrap();
+            game.lan.as_mut().unwrap().hub.away.insert(conn);
+            kit
+        })
+    }
+
+    /// Two players stand together in a region and one disconnects there. The other's jump then
+    /// leaves nobody behind, so it counts both areas.
+    #[test]
+    #[ignore = "daily"]
+    fn a_player_who_disconnects_in_a_region_leaves_the_ticket_map() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let kits = lend_both_guests(game);
+            let mut region = game.streaming.fork();
+            region.move_players([(12, Some((0, 0))), (13, Some((0, 0)))].into_iter());
+            game.update_dedicated_streaming();
+            game.lan.as_ref().unwrap().hub.lan.shared.roster_remove(13);
+            region.move_players([(12, Some((0, 0)))].into_iter());
+            game.update_dedicated_streaming();
+            assert_eq!(region.ticket_slots(), 8192, "nobody moved");
+            region.move_players([(12, Some((1000, 0)))].into_iter());
+            game.update_dedicated_streaming();
+            assert_eq!(region.ticket_slots(), 16_384);
+            drop(kits);
+        });
+    }
+
     /// Players lent to a region stay in the level, whose ticket map the region's streamer shares.
     #[test]
     #[ignore = "daily"]
@@ -5365,16 +5398,11 @@ mod tests {
                 game.update_dedicated_streaming();
                 game.streaming.ticket_slots()
             };
-            let dim = game.dim;
             assert_eq!(place(game, 13, 8.0), 8192);
             assert_eq!(place(game, 13, 328.0), 8192);
             assert_eq!(place(game, 13, 648.0), 8192);
 
-            let kits = [12, 13].map(|conn| {
-                let kit = game.take_player_kit(conn, dim).unwrap();
-                game.lan.as_mut().unwrap().hub.away.insert(conn);
-                kit
-            });
+            let kits = lend_both_guests(game);
             game.update_dedicated_streaming();
             let mut region = game.streaming.fork();
             let here = |x| [(12, Some((0, 0))), (13, Some((x, 0)))].into_iter();

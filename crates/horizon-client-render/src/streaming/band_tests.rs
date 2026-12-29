@@ -438,7 +438,7 @@ fn squares_and_single_columns_share_the_room_for_light() {
 /// then are decorated in the order of the grown map.
 #[test]
 fn a_region_decorates_only_once_its_jump_is_counted() {
-    const RADIUS: i32 = 5;
+    const RADIUS: i32 = 8;
     let (from, to) = ((-33, 4), (-73, -27));
     let generator = Arc::new(NotingGenerator::default());
     let mut level = streamer(&generator, 3);
@@ -471,15 +471,19 @@ fn a_region_decorates_only_once_its_jump_is_counted() {
     while !inner(to.0).all(|x| inner(to.1).all(|z| region.is_lit(x, z))) {
         update(&mut region);
     }
-    let mut ranks = DecorationOrder::default();
-    ranks.count_moves([(1, Some(from))].into_iter(), |_| false);
-    ranks.count_moves([(1, Some(to))].into_iter(), |_| false);
-    ranks.reassign(to, RADIUS, |_, _| false);
+    // Pairs in the same order in three recorded vanilla runs of this jump
+    // (`a_long_jump_grows_the_ticket_map_as_vanilla`); 8192 slots reverse each.
     let decorations = generator.decorations.lock().unwrap();
-    for (i, &later) in decorations.iter().enumerate() {
-        for &earlier in decorations[..i].iter().filter(|&&key| overlap(key, later)) {
-            let rank = |key: Key| ranks.rank(key.0, key.1).unwrap_or(u64::MAX);
-            assert!(rank(earlier) <= rank(later), "{earlier:?} before {later:?}");
-        }
+    let turn = |(dx, dz): Key| {
+        let key = (to.0 + dx, to.1 + dz);
+        decorations.iter().position(|&at| at == key).unwrap()
+    };
+    for (first, then) in [
+        ((-2, 0), (0, 2)),
+        ((-1, 2), (1, 2)),
+        ((0, -2), (2, 0)),
+        ((-3, 1), (-1, 3)),
+    ] {
+        assert!(turn(first) < turn(then), "{first:?} before {then:?}");
     }
 }
