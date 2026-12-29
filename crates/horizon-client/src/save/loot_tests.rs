@@ -896,13 +896,7 @@ fn a_full_chunks_block_entity_items_are_decoded_against_the_worlds_registry() {
         ColumnLayout::VANILLA,
     )
     .expect("load proto chunk");
-    let again = encode_proto(
-        &loaded,
-        &registry,
-        &biomes,
-        Some(&tables),
-        LevelShape::OVERWORLD,
-    );
+    let again = encode_proto(&loaded, &registry, &biomes, None, LevelShape::OVERWORLD);
     let block_entities = |saved: &NamedTag| saved.tag.get("block_entities").cloned();
     assert_eq!(block_entities(&again), block_entities(&proto));
 }
