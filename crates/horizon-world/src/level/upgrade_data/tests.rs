@@ -38,10 +38,12 @@ fn indices_pair_chests_and_pop_the_unsupported() {
     let at = |pos: BlockPos| (pos.y & 15) << 8 | (pos.z & 15) << 4 | (pos.x & 15);
     let section = (64 - world.level.min_y()) / 16;
     let data = data(&format!(
-        "{{Indices:{{\"{section}\":[I;{},{},{}]}}}}",
+        "{{Indices:{{\"{section}\":[I;{},{},{}],\"{}\":[I;0]}}}}",
         at(west),
         at(floating),
-        at(falls)
+        at(falls),
+        // No level has this section; times 16 it is 0 again.
+        1u64 << 60
     ));
     let swaps = upgrade(&mut world, (0, 0), &data);
     // `direction == facing.getClockWise()` is the left half, which facing

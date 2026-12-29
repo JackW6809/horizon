@@ -133,12 +133,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         swaps: &mut Vec<(BlockPos, BlockPos)>,
     ) {
         for (section, indices) in &data.indices {
-            let Ok(bottom) = i32::try_from(section * 16).map(|y| self.level.min_y() + y) else {
+            // Vanilla reads only the level's own sections.
+            let Some(bottom) = i32::try_from(*section)
+                .ok()
+                .and_then(|section| section.checked_mul(16)?.checked_add(self.level.min_y()))
+                .filter(|&bottom| bottom < self.level.max_y())
+            else {
                 continue;
             };
-            if bottom >= self.level.max_y() {
-                continue;
-            }
             for &at in indices {
                 let pos = BlockPos::new(
                     cx * 16 + (at & 15),
