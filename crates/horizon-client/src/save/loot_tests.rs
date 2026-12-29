@@ -901,34 +901,6 @@ fn a_full_chunks_block_entity_items_are_decoded_against_the_worlds_registry() {
     assert_eq!(block_entities(&again), block_entities(&proto));
 }
 
-#[test]
-fn saved_entity_items_are_decoded_against_the_worlds_registry() {
-    let read = |input: &str| horizon_core::nbt::parse_snbt(input).unwrap().0;
-    let world = tempfile::tempdir().unwrap();
-    let save = SaveDir::new(world.path().into(), LevelShape::OVERWORLD);
-    let tables = SaveTables::for_heightmaps(crate::assets::Properties::for_tests(&[]));
-    tables.install_saved_item_registry(Arc::default());
-    let _ = save.tables.set(Arc::new(tables));
-    let stand = |item: &str| {
-        read(&format!(
-            r#"{{id:"minecraft:armor_stand",Pos:[1.0d,64.0d,1.0d],equipment:{{head:{item}}}}}"#
-        ))
-    };
-    save.save_entities_later(vec![((0, 0), vec![stand(OLD_EGG)])])
-        .unwrap();
-    let mut chunk = Chunk::empty(0, 0);
-    save.read_chunk_entities(&mut chunk);
-    assert_eq!(
-        chunk.entities[0].get("equipment"),
-        stand(DECODED_EGG).get("equipment")
-    );
-    // A read that only merges into the record keeps what nobody loaded.
-    assert_eq!(
-        save.load_entities(0, 0)[0].get("equipment"),
-        stand(OLD_EGG).get("equipment")
-    );
-}
-
 /// The world's opener is read before its registry is loaded.
 #[test]
 fn the_openers_saved_items_are_decoded_once_the_registry_is_loaded() {

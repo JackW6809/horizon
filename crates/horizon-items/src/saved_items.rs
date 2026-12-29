@@ -5,7 +5,7 @@
 //! result), so the stack, its count and its other components stay.
 use horizon_client_core::registries::Registries;
 use horizon_core::identifier::Identifier;
-use horizon_core::nbt::{Compound, Tag};
+use horizon_core::nbt::{Compound, Tag, parse_snbt_fully};
 use horizon_world::datafix::dynamic::{as_number, namespaced_eq};
 
 /// An id `registry` holds. Deliberately unlike vanilla, which leaves out any id
@@ -33,7 +33,14 @@ pub fn drop_undecodable(record: &mut Tag, registry: &Registries) -> bool {
         return false;
     }
     let mut changed = false;
-    for key in ["item", "Item", "RecordItem", "Book", "FireworksItem"] {
+    for key in [
+        "item",
+        "Item",
+        "RecordItem",
+        "Book",
+        "FireworksItem",
+        "weapon",
+    ] {
         if let Some(item) = record.get_mut(&key.into()) {
             changed |= stack(item, registry);
         }
@@ -84,14 +91,10 @@ fn component<'a>(components: &'a mut Compound, key: &'a str) -> impl Iterator<It
         .map(|(_, value)| value)
 }
 
-/// Removes component `key` if its value, a compound, is not `decodable`. True when it did.
+/// Removes component `key` if its value is not `decodable`. True when it did.
 fn remove_unless(components: &mut Compound, key: &str, decodable: impl Fn(&Tag) -> bool) -> bool {
     let before = components.len();
-    components.retain(|id, value| {
-        !matches!(value, Tag::Compound(_))
-            || !namespaced_eq(&id.to_string_lossy(), key)
-            || decodable(value)
-    });
+    components.retain(|id, value| !namespaced_eq(&id.to_string_lossy(), key) || decodable(value));
     components.len() != before
 }
 
@@ -135,14 +138,22 @@ fn stack(tag: &mut Tag, registry: &Registries) -> bool {
     };
     let mut changed = false;
     for key in ["minecraft:enchantments", "minecraft:stored_enchantments"] {
+        changed |= remove_unless(components, key, |levels| matches!(levels, Tag::Compound(_)));
         for levels in component(components, key) {
             changed |= enchantment_levels(levels, registry);
         }
     }
-    // `TypedEntityData.codec(EntityType.CODEC)`: no registered `id`, no component.
-    changed |= remove_unless(components, "minecraft:entity_data", |data| {
+    // `TypedEntityData.codec(EntityType.CODEC)`: no registered `id`, no component. The data can
+    // also be written out as SNBT (`CustomData.COMPOUND_TAG_CODEC`).
+    let registered = |data: &Tag| {
         matches!(data.get("id"), Some(Tag::String(id))
             if known(&id.to_string_lossy(), registry, "minecraft:entity_type"))
+    };
+    changed |= remove_unless(components, "minecraft:entity_data", |data| match data {
+        Tag::String(text) => {
+            parse_snbt_fully(&text.to_string_lossy()).is_ok_and(|data| registered(&data))
+        }
+        data => registered(data),
     });
     // `WrittenBookContent.CODEC`: `title` and `author` are required. A bad value in an optional
     // field leaves the rest.
@@ -275,6 +286,42 @@ mod tests {
                 check(&kept, &kept);
             }
         }
+    }
+
+    #[test]
+    fn a_component_of_the_wrong_type_is_dropped() {
+        let item = |components: &str| {
+            format!(
+                "{{id:'minecraft:bat_spawn_egg',count:1,components:{{{components}'minecraft:custom_name':'x'}}}}"
+            )
+        };
+        for bad in [
+            "'minecraft:written_book_content':7,",
+            "'minecraft:entity_data':7,",
+            "'minecraft:entity_data':'{id:\"Bat\"}',",
+            "'minecraft:enchantments':7,",
+            "'minecraft:stored_enchantments':[],",
+        ] {
+            check(&item(bad), &item(""));
+        }
+        // `TagParser.FLATTENED_CODEC`: the data as text.
+        let text = item("'minecraft:entity_data':'{id:\"minecraft:bat\"}',");
+        check(&text, &text);
+    }
+
+    #[test]
+    fn an_arrows_weapon_is_decoded_too() {
+        let arrow = |levels: &str| {
+            parse_snbt(&format!(
+                "{{id:'minecraft:arrow',weapon:{{id:'minecraft:bow',count:1,components:\
+                 {{'minecraft:enchantments':{{{levels}'minecraft:mending':1}}}}}}}}"
+            ))
+            .unwrap()
+            .0
+        };
+        let mut record = arrow("'minecraft:null':1,");
+        assert!(drop_undecodable(&mut record, &registry()));
+        assert_eq!(record, arrow(""));
     }
 
     /// The forms the item reader takes besides vanilla's own.

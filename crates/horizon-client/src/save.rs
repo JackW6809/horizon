@@ -5802,25 +5802,13 @@ impl SaveDir {
         match self.load_entities_from(x, z, Some(&mut chunk.entity_read), |data| {
             self.read_entity_data(x, z, data)
         }) {
-            Ok((mut trees, data)) if chunk.entity_read == crate::chunk::EntityRead::Ready => {
-                self.decode_entity_items(&mut trees);
+            Ok((trees, data)) if chunk.entity_read == crate::chunk::EntityRead::Ready => {
                 chunk.set_entity_data(data);
                 chunk.entities.extend(trees)
             }
             // Edits over a damaged record come from the admission read.
             Ok(_) => (),
             Err(_) => chunk.entity_read = crate::chunk::EntityRead::Unreadable,
-        }
-    }
-
-    /// The items of entities that load with their chunk, as `ItemStack.CODEC` reads them. A read
-    /// that only merges into the record leaves the items of entities nobody loaded as they are.
-    fn decode_entity_items(&self, trees: &mut [Tag]) {
-        let tables = self.tables.get();
-        if let Some(registry) = tables.and_then(|tables| tables.saved_item_registry()) {
-            for entity in trees {
-                drop_undecodable(entity, &registry);
-            }
         }
     }
 
@@ -9824,8 +9812,7 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
                 .save
                 .load_entities_from(x, z, None, |data| self.save.read_entity_data(x, z, data))
             {
-                Ok((mut trees, data)) => {
-                    self.save.decode_entity_items(&mut trees);
+                Ok((trees, data)) => {
                     chunk.set_entity_data(data);
                     chunk.entities.extend(trees);
                     chunk.entity_read = EntityRead::Ready;

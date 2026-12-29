@@ -7032,7 +7032,17 @@ impl Game<'_> {
         self.world = world;
         self.inventory = inventory;
         self.save = self.with_profession_save_snapshot(save);
-        if let Some(tables) = self.save.tables.get() {
+        // Without the command export there are no tables yet: a world of its own makes them here,
+        // so that its chunks have the registry from the first read.
+        let tables =
+            if self.options.execution_role.is_client() {
+                self.save.tables.get()
+            } else {
+                Some(self.save.tables.get_or_init(|| {
+                    Arc::new(horizon_client::save::SaveTables::new(&self.pack.assets))
+                }))
+            };
+        if let Some(tables) = tables {
             tables.install_component_item_tags(&self.ui.registries.item_tags);
             tables.install_saved_item_registry(self.items().component_registry.clone());
         }

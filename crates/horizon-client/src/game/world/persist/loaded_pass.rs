@@ -311,6 +311,13 @@ impl Game<'_> {
             }
             return;
         }
+        // `ItemStack.CODEC`, as the entity loads: a record kept instead keeps its items as saved.
+        if is_mob || entity_nbt::position(&tag).is_some() {
+            horizon_items::saved_items::drop_undecodable(
+                &mut tag,
+                &self.items().component_registry,
+            );
+        }
         if (matches!(
             kind.as_str(),
             "minecraft:experience_orb"
