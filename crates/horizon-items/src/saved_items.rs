@@ -21,7 +21,9 @@ fn known(id: &str, registry: &Registries, kind: &str) -> bool {
 
 /// The item stacks a saved block entity, entity or player keeps, as
 /// `ItemStack.CODEC` reads them against `registry` (the world's own, with its
-/// packs and mods). True when something was left out.
+/// packs and mods). True when something was left out. Riders and a player's
+/// vehicle are entities of their own: each is read here as it loads, and one
+/// that does not load keeps its items as saved.
 pub fn drop_undecodable(record: &mut Tag, registry: &Registries) -> bool {
     let Tag::Compound(record) = record else {
         return false;
@@ -65,18 +67,6 @@ pub fn drop_undecodable(record: &mut Tag, registry: &Registries) -> bool {
             if let Some(sell) = offer.get_mut("sell") {
                 changed |= stack(sell, registry);
             }
-        }
-    }
-    // The vehicle a saved player rides.
-    if let Some(entity) = record
-        .get_mut(&"RootVehicle".into())
-        .and_then(|vehicle| vehicle.get_mut("Entity"))
-    {
-        changed |= drop_undecodable(entity, registry);
-    }
-    if let Some(Tag::List(passengers)) = record.get_mut(&"Passengers".into()) {
-        for passenger in passengers {
-            changed |= drop_undecodable(passenger, registry);
         }
     }
     changed
@@ -400,21 +390,6 @@ mod tests {
             );
             check(&egg, &egg);
         }
-    }
-
-    #[test]
-    fn a_ridden_vehicles_items_are_decoded_too() {
-        let player = |components: &str| {
-            parse_snbt(&format!(
-                "{{RootVehicle:{{Entity:{{id:'minecraft:chest_minecart',Items:[\
-                 {{id:'minecraft:bow',count:1{components}}}]}}}}}}"
-            ))
-            .unwrap()
-            .0
-        };
-        let mut record = player(",components:{'minecraft:enchantments':{'null':1}}");
-        assert!(drop_undecodable(&mut record, &registry()));
-        assert_eq!(record, player(",components:{'minecraft:enchantments':{}}"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Save visibility while authoritative rows are lent out.
 use super::*;
+use horizon_items::saved_items::drop_undecodable;
 
 // Mark the saved-entity reconstruction route. Individual NBT decoders use
 // the codec scope; mod callbacks and packet serializers run outside it.
@@ -311,12 +312,9 @@ impl Game<'_> {
             }
             return;
         }
-        // `ItemStack.CODEC`, as the entity loads: a record kept instead keeps its items as saved.
+        // As the entity loads: a record kept instead keeps its items as saved.
         if is_mob || entity_nbt::position(&tag).is_some() {
-            horizon_items::saved_items::drop_undecodable(
-                &mut tag,
-                &self.items().component_registry,
-            );
+            drop_undecodable(&mut tag, &self.items().component_registry);
         }
         if (matches!(
             kind.as_str(),

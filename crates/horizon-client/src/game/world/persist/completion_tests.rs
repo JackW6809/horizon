@@ -1119,6 +1119,26 @@ fn saved_items_are_decoded_only_as_their_entity_loads() {
             record("minecraft:armor_stand", 700, pos, "").get("equipment")
         );
 
+        // Of two riders, the one whose UUID is taken does not load and stays as saved.
+        let riders = [700, 703].map(|uuid| record("minecraft:armor_stand", uuid, pos, old));
+        let pig = passenger_record("pig", 702, riders.to_vec());
+        game.spawn_loaded_entity((0, 0), pig, None);
+        let pig = id(game, 702).expect("the pig loads");
+        let saved = game.command_target_nbt(Target::Mob(pig)).unwrap();
+        let Some(Tag::List(riders)) = saved.get("Passengers") else {
+            panic!("both riders are saved");
+        };
+        for (rider, components) in [(700, old), (703, "")] {
+            let saved = riders
+                .iter()
+                .find(|tag| entity_nbt::uuid(tag) == Some([161, 26, 3, rider]))
+                .expect("a saved rider");
+            assert_eq!(
+                saved.get("equipment"),
+                record("minecraft:armor_stand", rider, pos, components).get("equipment")
+            );
+        }
+
         // A mob without a position waits for chunk (0, 0).
         game.world.chunks.remove(&(0, 0));
         let waiting = record("minecraft:zombie", 701, "", old);
