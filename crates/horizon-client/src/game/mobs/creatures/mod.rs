@@ -1501,7 +1501,11 @@ impl Game<'_> {
                 Arc::make_mut(c).fresh = false;
             });
             self.world.chunks.remove_fresh(&key);
-            self.spawn_generation_creatures(key.0, key.1);
+            // A stand-in's saved chunk had its own, which are stored beside it: more would join
+            // them on every visit.
+            if !self.is_stand_in(key) {
+                self.spawn_generation_creatures(key.0, key.1);
+            }
         }
     }
     /// Advance every mob one tick, then apply their events.
