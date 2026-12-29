@@ -310,11 +310,12 @@ impl SaveDir {
             if record.deletes() {
                 unread.remove(&(*x, *z));
             }
-            // A chunk tells for itself: one that was there before the failed read is the
-            // player's own, and a stand-in stays one when a later read gets the record.
+            // It tells for itself: a chunk that was there before a failed read is the player's
+            // own, and a stand-in stays one when a later read gets the record.
             let keep = match record {
                 Record::Chunk(chunk, ..) => !chunk.stand_in,
-                _ => !unread.contains(&(*x, *z)),
+                Record::Proto(proto, _) => !proto.column.stand_in,
+                _ => true,
             };
             if keep {
                 poi.extend(snapshot);

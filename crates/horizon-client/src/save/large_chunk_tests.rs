@@ -94,11 +94,10 @@ impl ChunkGenerator for Empty {
     type Worker = ();
     fn worker(&self) {}
     fn proto(&self, _: &mut (), x: i32, z: i32) -> crate::streaming::Proto {
-        Box::new((x, z))
+        Box::new(Chunk::empty(x, z))
     }
     fn finish(&self, proto: crate::streaming::Proto) -> Chunk {
-        let (x, z) = *proto.downcast().unwrap();
-        Chunk::empty(x, z)
+        *proto.downcast().unwrap()
     }
 }
 
@@ -180,6 +179,21 @@ fn a_stand_in_is_not_written_over_a_record_that_may_be_whole() {
             save(&world, &chunk, later);
             assert!(fs::read(&external).unwrap() == written, "written over");
         }
+
+        // Two streamers at once: what one could not read says nothing about the other's.
+        let world = open();
+        let read = world.proto(&mut (), 20, 20);
+        mode(0o000);
+        let unread = world.proto(&mut (), 20, 20);
+        mode(0o644);
+        let finish = |proto| {
+            let mut chunk = world.finish(proto);
+            world.read_entities(&mut chunk);
+            chunk
+        };
+        assert!(!finish(read).stand_in, "marked by the other's failed read");
+        assert!(world.load(20, 20).is_some());
+        assert!(finish(unread).stand_in, "cleared by the other's read");
 
         for (later, block) in [
             (false, "minecraft:gold_block"),

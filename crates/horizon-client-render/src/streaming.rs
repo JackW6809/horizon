@@ -213,6 +213,13 @@ pub trait ChunkGenerator: Send + Sync + 'static {
     }
     /// Put a saved proto chunk's state back onto `proto`.
     fn restore_proto(&self, _proto: &mut Proto, _saved: crate::chunk::SavedProto) {}
+    /// Marks `proto` as made because its saved chunk did not read ([`Chunk::stand_in`]): the chunk
+    /// it finishes as, and what is saved of it before, keep the mark.
+    fn mark_stand_in(&self, proto: &mut Proto) {
+        if let Some(chunk) = proto.downcast_mut::<Chunk>() {
+            chunk.stand_in = true;
+        }
+    }
     /// Save proto chunks decoration wrote to, so that they come back as they
     /// were: generating them again would lose those writes.
     fn save_protos(&self, _protos: &[&Proto]) {}

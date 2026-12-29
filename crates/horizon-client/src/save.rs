@@ -4893,10 +4893,10 @@ impl SaveDir {
                 }
             })
     }
-    /// What loading the terrain of `x, z` gave. When its record did not read but may be whole,
-    /// the chunk generated in its place ([`Chunk::stand_in`]) is not written over it. Only
-    /// the loads that make a column count: a failed read for anything else (a structure
-    /// search, far terrain) says nothing about the chunk a player already has.
+    /// What loading the terrain of `x, z` gave. A record that did not read but may be whole is
+    /// remembered: it can read again by the time a proto chunk is made for it, which is then
+    /// still a stand-in ([`Chunk::stand_in`]). Only the loads that make a column count, not a
+    /// structure search or far terrain.
     fn loaded<T>(&self, x: i32, z: i32, read: std::result::Result<Option<T>, Unread>) -> Option<T> {
         let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
         match &read {
@@ -5404,17 +5404,10 @@ impl SaveDir {
         biomes: &Biomes,
     ) -> Result<usize> {
         biomes.ensure_saveable()?;
-        // Encoded below, a chunk no longer tells whether it is a stand-in: those are left out
-        // here, and the others replace whatever did not read.
+        // Encoded below, a stand-in no longer tells what it is.
         let (held, saved): (Vec<_>, Vec<_>) = chunks.iter().cloned().partition(|c| c.stand_in);
         for c in held {
             self.report_held_back(c.x, c.z);
-        }
-        {
-            let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
-            for c in &saved {
-                unread.remove(&(c.x, c.z));
-            }
         }
         let tables = self.tables.get().map(|t| &**t);
         let records = saved
@@ -9196,7 +9189,6 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
         Some(chunk)
     }
     fn read_entities(&self, chunk: &mut Chunk) {
-        chunk.stand_in = self.save.is_unread(chunk.x, chunk.z);
         self.save.read_chunk_entities(chunk);
     }
     fn accept_entities(&self, chunk: &mut Chunk) {
@@ -9239,7 +9231,10 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
     }
     fn proto(&self, worker: &mut G::Worker, x: i32, z: i32) -> crate::streaming::Proto {
         let read = (self.save).try_load_proto(x, z, self.registry.registry, &self.biomes);
+        let unread = matches!(&read, Err(Unread { whole: true })) && self.save.backend.is_none();
         let saved = self.save.loaded(x, z, read);
+        // Of this attempt, not of the position: another streamer's read says nothing about it.
+        let stand_in = unread || (saved.is_none() && self.save.is_unread(x, z));
         // A saved proto chunk resumes where it was saved, as vanilla's does.
         // A record from another slot (a copied region file) is laid over this slot's own terrain.
         let mut proto = saved
@@ -9249,6 +9244,9 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
             .unwrap_or_else(|| self.inner.proto(worker, x, z));
         if let Some(saved) = saved {
             self.inner.restore_proto(&mut proto, saved);
+        }
+        if stand_in {
+            self.inner.mark_stand_in(&mut proto);
         }
         proto
     }
@@ -9350,6 +9348,9 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
     }
     fn decorate(&self, worker: &mut G::Worker, region: &mut [crate::streaming::Proto; 9]) {
         self.inner.decorate(worker, region);
+    }
+    fn mark_stand_in(&self, proto: &mut crate::streaming::Proto) {
+        self.inner.mark_stand_in(proto);
     }
     fn finish(&self, proto: crate::streaming::Proto) -> Chunk {
         self.inner.finish(proto)
