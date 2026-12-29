@@ -9332,6 +9332,12 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
             .tables
             .get_or_init(|| Arc::new(SaveTables::new(&self.registry)));
         let key = (chunk.x, chunk.z);
+        // Nobody was in it, so nothing of a stand-in is worth keeping: the entities saved beside
+        // the record that did not read stay as they are too.
+        if chunk.stand_in {
+            self.save.report_held_back(key.0, key.1);
+            return;
+        }
         ChunkGenerator::accept_entities(self, &mut chunk);
         let trees = std::mem::take(&mut chunk.entities);
         let entities =

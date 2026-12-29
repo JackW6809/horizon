@@ -2154,7 +2154,13 @@ impl<G: ChunkGenerator> Jobs<G> {
 /// place of any an earlier read gave it. `PersistentEntitySectionManager.updateChunkStatus` asks
 /// for the stored entities of every chunk that becomes accessible, whether its terrain was read
 /// or generated: an entity can be saved in a chunk that has never been generated.
+///
+/// A stand-in ([`Chunk::stand_in`]) places none of its own: the saved chunk's are stored already, and
+/// these would be saved beside them on every visit.
 fn add_stored_entities<G: ChunkGenerator>(generator: &G, chunk: &mut Chunk) {
+    if chunk.stand_in {
+        chunk.generated_entities = 0;
+    }
     chunk.entities.truncate(chunk.generated_entities);
     generator.read_entities(chunk);
 }
@@ -10532,7 +10538,8 @@ mod reload_tests {
     }
 
     /// A chunk is a stand-in when the look for what another holder saved in it fails: as it is
-    /// finished from its proto chunk, and as it is checked after changing hands once finished.
+    /// finished from its proto chunk, and as it is checked after changing hands once finished. It
+    /// brings only the entities stored for it, not the ones generation placed.
     #[test]
     fn a_generated_chunk_is_a_stand_in_when_the_look_for_a_saved_one_fails() {
         let held = |since| Some(Tenure { since, open: true });
@@ -10546,6 +10553,7 @@ mod reload_tests {
             level
                 .unreadable
                 .store(fails_finishing == Some(true), Ordering::SeqCst);
+            *level.entities.lock().unwrap() = vec![entity("stored")];
             let mut streaming = streamer_of(&level);
             let mut world = World::new(BlockStateId(0), 0);
             let deadline = Instant::now() + Duration::from_secs(20);
@@ -10566,6 +10574,10 @@ mod reload_tests {
             level.finish_closed.store(false, Ordering::SeqCst);
             let got = run(&|w| w.chunks.contains_key(&(1, 0)));
             assert_eq!(got, Some(expected), "{name}");
+            let (_, entities) = (world.loaded_entities.iter())
+                .find(|(key, _)| *key == (1, 0))
+                .unwrap();
+            assert_eq!(entities.len(), if expected { 1 } else { 2 }, "{name}");
         }
     }
 

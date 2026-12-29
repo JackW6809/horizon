@@ -189,6 +189,28 @@ fn a_stand_in_is_not_written_over_a_record_that_may_be_whole() {
         assert!(fs::read(&external).unwrap() == written, "written over");
     }
 
+    // It finishes after its players left: neither record changes, and its neighbour is saved.
+    let entity = |id| Tag::compound([("id", string(id))]);
+    let world = open();
+    let stored = vec![entity("minecraft:cow")];
+    (world.save)
+        .save_entities(vec![((20, 20), stored.clone())])
+        .unwrap();
+    block();
+    let mut late = stand_in(&world);
+    assert!(late.entities == stored, "the entity record did not read");
+    late.entities.push(entity("minecraft:pig"));
+    let mut neighbour = Chunk::empty(21, 20);
+    neighbour.set(1, 64, 2, chest);
+    world.save_finished(late);
+    world.save_finished(neighbour);
+    world.save.flush().unwrap();
+    unblock();
+    let reopened = open();
+    assert!(fs::read(&external).unwrap() == written, "written over");
+    assert!(reopened.save.load_entities(20, 20) == stored);
+    assert_eq!(reopened.load(21, 20).unwrap().get(1, 64, 2), chest);
+
     // Loading fails, then the record reads again before a chunk is generated for it.
     let world = open();
     block();
