@@ -3571,6 +3571,24 @@ impl Game<'_> {
         horizon_threads::release_everywhere();
     }
 
+    /// Where the level's players are now, for the size of its ticket map. A region knows its own
+    /// players; the server's game also knows who left the level, from it or from a region.
+    fn move_ticket_players(&mut self) {
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        let elsewhere = |conn: u32| {
+            let sets = self.regions.resident.iter();
+            sets.filter(|(dim, _)| **dim != self.dim)
+                .flat_map(|(_, set)| set.games.iter())
+                .any(|slot| slot.players.iter().any(|p| p.conn == conn))
+        };
+        let in_region = self.regions.link.is_some();
+        let gone = |conn| !in_region && (!host.hub.away.contains(&conn) || elsewhere(conn));
+        let here = host.loading_players(self.spectators_generate_chunks());
+        self.streaming.move_players(here, gone);
+    }
+
     fn spectators_generate_chunks(&self) -> bool {
         self.ui
             .rules
@@ -3601,10 +3619,7 @@ impl Game<'_> {
     /// nobody is online a dedicated server keeps none (vanilla has no spawn
     /// ticket), an integrated one the spawn chunk's.
     pub(super) fn update_dedicated_streaming(&mut self) {
-        let rule = self.spectators_generate_chunks();
-        let host = self.lan.as_ref();
-        let players = host.into_iter().flat_map(|h| h.loading_chunks(rule));
-        self.streaming.move_players(players);
+        self.move_ticket_players();
         let guest = self.loading_guest_chunk();
         self.streaming.radius = streaming_radius(
             self.is_dedicated_server(),
@@ -5331,6 +5346,43 @@ mod tests {
             assert_eq!(tick(8.0, "minecraft:the_nether"), 8192);
             assert_eq!(tick(16_008.0, "minecraft:overworld"), 8192);
             assert_eq!(tick(8.0, "minecraft:overworld"), 16_384);
+        });
+    }
+
+    /// Players lent to a region stay in the level, whose ticket map the region's streamer shares.
+    #[test]
+    #[ignore = "daily"]
+    fn regions_share_their_levels_ticket_map() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let place = |game: &mut crate::game::Game<'_>, conn, x: f64| {
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                hub.update_guest(conn, |guest| guest.position[0] = x)
+                    .unwrap();
+                game.update_dedicated_streaming();
+                game.streaming.ticket_slots()
+            };
+            let dim = game.dim;
+            assert_eq!(place(game, 13, 8.0), 8192);
+            assert_eq!(place(game, 13, 328.0), 8192);
+            assert_eq!(place(game, 13, 648.0), 8192);
+
+            let kits = [12, 13].map(|conn| {
+                let kit = game.take_player_kit(conn, dim).unwrap();
+                game.lan.as_mut().unwrap().hub.away.insert(conn);
+                kit
+            });
+            game.update_dedicated_streaming();
+            let mut region = game.streaming.fork();
+            let here = |x| [(12, Some((0, 0))), (13, Some((x, 0)))].into_iter();
+            region.move_players(here(40), |_| false);
+            assert_eq!(region.ticket_slots(), 8192, "nobody moved");
+            region.move_players(here(1000), |_| false);
+            assert_eq!(
+                game.streaming.ticket_slots(),
+                16_384,
+                "a jump in the region"
+            );
+            drop(kits);
         });
     }
 

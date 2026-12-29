@@ -9,7 +9,7 @@ pub fn main() -> Result<(), Box<dyn Error>> {
         let ticks: Vec<Vec<Option<(i32, i32)>>> = serde_json::from_str(line)?;
         let mut order = DecorationOrder::default();
         for players in ticks {
-            order.move_players(players.into_iter().flatten());
+            order.move_players((0..).zip(players), |_| false);
             writeln!(out, "{}", order.ticket_slots())?;
         }
     }

@@ -31,6 +31,8 @@ def cases():
     # Two far apart: one leaves, the other stays, a third comes.
     yield [[(0, 0), None], [(0, 0), (900, 0)], [None, (900, 0)], [None, (901, 0)], [(0, 0), (901, 0)]]
     yield [[(0, 0), (900, 0)]]  # both in one tick
+    yield [[(0, 0), None], [(0, 0), (900, 0)], [None, None]]  # both leaving in one tick
+    yield [[(0, 0), None], [(0, 0), (900, 0)], [None, (900, 0)], [None, None]]  # one after the other
     yield [[(0, 0), None], [None, (900, 0)]]  # one for the other in one tick
     yield [[(0, 0), (0, 0)], [None, (0, 0)], [(0, 0), (900, 900)], [(900, 900), (900, 900)]]  # in one chunk
     yield [[(300 * i, 0) for i in range(n)] for n in (1, 2, 4, 8)]  # fewer and more at once

@@ -2464,6 +2464,7 @@ impl Streaming {
         // A region's streamer keeps its columns by the level's alias, as this one does.
         s.alias = self.alias.clone();
         s.lod_alias = self.lod_alias.clone();
+        s.decoration_order = self.decoration_order.fork();
         s
     }
     /// A lightweight paused placeholder streamer with no generator worker state, proto chunks, or light views:
@@ -4607,8 +4608,12 @@ impl Streaming {
         self.ranges().in_range(x, z, margin)
     }
     /// The chunks the level's players are in, every tick (see [`DecorationOrder::move_players`]).
-    pub fn move_players(&mut self, players: impl Iterator<Item = (i32, i32)>) {
-        self.decoration_order.move_players(players);
+    pub fn move_players(
+        &mut self,
+        here: impl Iterator<Item = (u32, Option<(i32, i32)>)>,
+        gone: impl Fn(u32) -> bool,
+    ) {
+        self.decoration_order.move_players(here, gone);
     }
     /// See [`DecorationOrder::ticket_slots`].
     pub fn ticket_slots(&self) -> u64 {

@@ -32,6 +32,7 @@
 //! further apart still decorate in parallel.
 use horizon_core::fast_hash::FxHashMap;
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Default)]
 pub struct DecorationOrder {
@@ -39,11 +40,27 @@ pub struct DecorationOrder {
     /// streamer schedules decoration: a fast hasher, not SipHash.
     rank: FxHashMap<(i32, i32), u64>,
     next: u64,
-    /// The chunks the level's players were in last ([`Self::move_players`]).
-    players: Vec<(i32, i32)>,
+    tickets: Arc<Mutex<PlayerTickets>>,
+}
+
+/// A level's players and what their moves made of its ticket map.
+#[derive(Default)]
+struct PlayerTickets {
+    /// The chunk each player was in last ([`DecorationOrder::move_players`]).
+    players: FxHashMap<u32, (i32, i32)>,
     /// Slots of `PlayerTicketTracker.toUpdateFromLevel`, once above
     /// [`TICKET_SET_CAPACITY`]. It is only ever `clear`ed, so it never shrinks.
-    ticket_capacity: u64,
+    capacity: u64,
+}
+
+impl PlayerTickets {
+    /// The chunks with a player, sorted, each once.
+    fn chunks(&self) -> Vec<(i32, i32)> {
+        let mut chunks: Vec<_> = self.players.values().copied().collect();
+        chunks.sort_unstable();
+        chunks.dedup();
+        chunks
+    }
 }
 
 impl DecorationOrder {
@@ -71,29 +88,44 @@ impl DecorationOrder {
         }
     }
 
+    /// An order of its own for another part of the same level, whose players and ticket map it
+    /// shares.
+    pub fn fork(&self) -> Self {
+        Self {
+            tickets: Arc::clone(&self.tickets),
+            ..Self::default()
+        }
+    }
+
     /// The chunks the level's players are in now, given every tick: a long jump, or several
-    /// players at once, grows the ticket map.
-    pub fn move_players(&mut self, players: impl Iterator<Item = (i32, i32)>) {
-        let mut now: Vec<_> = players.collect();
-        now.sort_unstable();
-        now.dedup();
-        if now != self.players {
-            // Doubled as often as it takes: a batch may hold many players.
-            loop {
-                let slots = self.ticket_slots();
-                let changed = changed_chunks(&self.players, &now, slots / 4 * 3);
-                self.ticket_capacity = grown_capacity(slots, changed);
-                if self.ticket_capacity == slots {
-                    break;
-                }
-            }
-            self.players = now;
+    /// players at once, grows the ticket map. `here` are the players this part of the level
+    /// knows of (None: not in the level), and `gone` says which of the others have left it.
+    pub fn move_players(
+        &mut self,
+        here: impl Iterator<Item = (u32, Option<(i32, i32)>)>,
+        gone: impl Fn(u32) -> bool,
+    ) {
+        let mut tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
+        let old = tickets.chunks();
+        tickets.players.retain(|&player, _| !gone(player));
+        for (player, chunk) in here {
+            match chunk {
+                Some(chunk) => tickets.players.insert(player, chunk),
+                None => tickets.players.remove(&player),
+            };
+        }
+        let new = tickets.chunks();
+        if old != new {
+            let slots = tickets.capacity.max(TICKET_SET_CAPACITY);
+            let changed = changed_chunks(&old, &new, slots / 4 * 3);
+            tickets.capacity = grown_capacity(slots, changed);
         }
     }
 
     /// Slots of `PlayerTicketTracker.toUpdateFromLevel` after the moves so far.
     pub fn ticket_slots(&self) -> u64 {
-        self.ticket_capacity.max(TICKET_SET_CAPACITY)
+        let tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
+        tickets.capacity.max(TICKET_SET_CAPACITY)
     }
 
     /// Rank a chunk that no ticket reached (forced or extra areas), after
@@ -176,44 +208,64 @@ fn ticket_hash(x: i32, z: i32) -> u64 {
 }
 
 /// The chunks whose distance to the nearest player changes when the players' chunks (sorted,
-/// each once) go from `old` to `new`, counted no further than `enough`: `DistanceManager` moves
-/// every player before the tracker runs, so these are the entries of one batch of
-/// `toUpdateFromLevel`.
+/// each once) go from `old` to `new`: `DistanceManager` moves every player before the tracker
+/// runs, so these are the entries of one batch of `toUpdateFromLevel`. May say 0 for a number
+/// up to `enough`.
 fn changed_chunks(old: &[(i32, i32)], new: &[(i32, i32)], enough: u64) -> u64 {
-    let moved: Vec<_> = old
+    const SIDE: usize = 2 * TRACKED as usize + 1;
+    let mut moved: Vec<_> = old
         .iter()
         .filter(|p| new.binary_search(p).is_err())
         .chain(new.iter().filter(|p| old.binary_search(p).is_err()))
         .copied()
         .collect();
-    let side = 2 * TRACKED as u64 + 1;
+    moved.sort_unstable();
     // Two squares that all but coincide hold hardly more chunks than one: a step stays small.
     let spread = |axis: fn(&(i32, i32)) -> i32| {
         let (low, high) = (moved.iter().map(axis).min(), moved.iter().map(axis).max());
-        side + u64::from(high.unwrap_or(0).abs_diff(low.unwrap_or(0)))
+        SIDE as u64 + u64::from(high.unwrap_or(0).abs_diff(low.unwrap_or(0)))
     };
-    let most = (spread(|p| p.0) * spread(|p| p.1)).min(side * side * moved.len() as u64);
+    let most = (spread(|p| p.0) * spread(|p| p.1)).min((SIDE * SIDE * moved.len()) as u64);
     if most <= enough {
         return 0;
     }
-    let level = |players: &[(i32, i32)], (x, z): (i32, i32)| {
-        let nearest = players.iter().map(|p| x.abs_diff(p.0).max(z.abs_diff(p.1)));
-        nearest.min().unwrap_or(u32::MAX).min(TRACKED as u32 + 1)
+    // The players whose squares meet the one around `(x, z)`.
+    let near = |players: &[(i32, i32)], (x, z): (i32, i32), found: &mut Vec<(i32, i32)>| {
+        found.clear();
+        let from = players.partition_point(|p| p.0 < x - 2 * TRACKED);
+        let meets = players[from..]
+            .iter()
+            .take_while(|p| p.0 <= x + 2 * TRACKED)
+            .filter(|p| (p.1 - z).abs() <= 2 * TRACKED);
+        found.extend(meets);
     };
-    let mut changed = 0;
-    for (i, around) in moved.iter().enumerate() {
-        for x in around.0 - TRACKED..=around.0 + TRACKED {
-            for z in around.1 - TRACKED..=around.1 + TRACKED {
-                // Counted with the first square that holds it.
-                if level(&moved[..i], (x, z)) > TRACKED as u32
-                    && level(old, (x, z)) != level(new, (x, z))
-                {
-                    changed += 1;
-                }
+    // The distances along row `z` of the square that starts at `left`.
+    let row = |players: &[(i32, i32)], left: i32, z: i32| {
+        let mut nearest = [TRACKED + 1; SIDE];
+        for p in players.iter().filter(|p| (p.1 - z).abs() <= TRACKED) {
+            for (x, nearest) in (left..).zip(&mut nearest) {
+                *nearest = (*nearest).min((x - p.0).abs().max((z - p.1).abs()));
             }
         }
-        if changed > enough {
-            break;
+        nearest
+    };
+    let (mut before, mut after, mut earlier) = (Vec::new(), Vec::new(), Vec::new());
+    let mut changed = 0;
+    for (i, &around) in moved.iter().enumerate() {
+        near(old, around, &mut before);
+        near(new, around, &mut after);
+        near(&moved[..i], around, &mut earlier);
+        let left = around.0 - TRACKED;
+        for z in around.1 - TRACKED..=around.1 + TRACKED {
+            // A chunk counts with the first square that holds it. Those squares start no further
+            // right, so of this row they hold the beginning.
+            let held = earlier.iter().filter(|p| (p.1 - z).abs() <= TRACKED);
+            let from = held.map(|p| p.0 + TRACKED + 1 - left).max().unwrap_or(0);
+            if from < SIDE as i32 {
+                let (was, is) = (row(&before, left, z), row(&after, left, z));
+                let pairs = was.iter().zip(&is).skip(from as usize);
+                changed += pairs.filter(|(was, is)| was != is).count() as u64;
+            }
         }
     }
     changed
@@ -586,10 +638,10 @@ mod tests {
     #[test]
     fn a_long_jump_grows_the_ticket_map_as_vanilla() {
         let mut order = DecorationOrder::default();
-        order.move_players([(-33, 4)].into_iter());
+        order.move_players([(1, Some((-33, 4)))].into_iter(), |_| false);
         order.reassign((-33, 4), 8, |_, _| false);
         let spawn: std::collections::HashSet<_> = order.ordered().into_iter().collect();
-        order.move_players([(-73, -27)].into_iter());
+        order.move_players([(1, Some((-73, -27)))].into_iter(), |_| false);
         order.reassign((-73, -27), 8, |x, z| spawn.contains(&(x, z)));
         let rank = |(dx, dz): (i32, i32)| order.rank(-73 + dx, -27 + dz).unwrap();
         for (first, then) in [

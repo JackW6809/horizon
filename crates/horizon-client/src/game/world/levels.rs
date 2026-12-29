@@ -2323,7 +2323,7 @@ impl Game<'_> {
             .collect();
         for dim in left {
             if let Some(parked) = self.levels.parked.get_mut(&dim) {
-                parked.streaming.move_players(std::iter::empty());
+                parked.streaming.move_players(std::iter::empty(), |_| true);
             }
         }
     }
