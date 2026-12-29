@@ -719,6 +719,12 @@ impl ItemEntity {
             Aabb::new_ordered(min, max)
         }
     }
+    /// `ItemEntity.hurtServer`'s subtraction, in float and then truncated. What a
+    /// destroyed item held stays in it until `hurt(0)` takes it out.
+    pub fn take_damage(&mut self, amount: f32) {
+        self.health = (self.health as f32 - amount) as i32;
+        self.destroyed = self.health <= 0;
+    }
     /// `ItemEntity.hurtServer`'s health: `amount` off the health, and an item
     /// whose health reaches 0 is destroyed at once (`ItemStack.onDestroyed`,
     /// then `discard`), so what it held leaves it here. None while the item

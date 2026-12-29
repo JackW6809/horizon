@@ -997,7 +997,7 @@ impl Game<'_> {
                 );
             }
             mod_api::EntityWrite::Hurt { amount, .. } => {
-                let _ = item.hurt(amount as i32);
+                item.take_damage(amount);
             }
             mod_api::EntityWrite::ResetFallDistance => item.fall_distance = 0.0,
             mod_api::EntityWrite::SetFireTicks(ticks) => item.fire_ticks = ticks,
@@ -1181,12 +1181,9 @@ impl Game<'_> {
             {
                 return false;
             }
-            // ItemEntity.hurtServer subtracts in float, then truncates. The
-            // owning batch spills a destroyed stack before removing the row.
-            item.health = (item.health as f32 - step.damage) as i32;
+            item.take_damage(step.damage);
             item.needs_sync = true;
             self.item_damage_event(item.position, None);
-            item.destroyed = item.health <= 0;
             return item.destroyed;
         }
         false
@@ -1256,6 +1253,9 @@ impl Game<'_> {
         if !client {
             // `Entity.applyEffectsFromBlocks`' checkInsideBlocks, at the batch.
             self.sweep_item_inside(item);
+            if item.destroyed {
+                return (false, true, landed, step.original_movement(), Vec::new());
+            }
         }
         let mut bubble_surfaces = Vec::new();
         let alive =

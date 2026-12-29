@@ -559,7 +559,7 @@ impl Game<'_> {
                 self.apply_item_splash(splash);
             }
             if discarded && item.destroyed {
-                // Step damage destroyed the moving item before its inside walk.
+                // A mod block destroyed the moving item: its step or its inside walk.
                 removed[i] = true;
                 if provenance && !fake_item {
                     gone.push((Destroy::Damage, item.id, item.stack.clone()));

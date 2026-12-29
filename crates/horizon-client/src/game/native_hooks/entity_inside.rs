@@ -850,6 +850,45 @@ mod sweep_tests {
         }
     }
 
+    /// `ItemStack.onDestroyed`: a bundle a part's write destroys spills what it held, once.
+    #[test]
+    #[ignore = "daily"]
+    fn a_killing_write_spills_a_bundle_once() {
+        for health in [5, 0] {
+            let part = InsidePart {
+                kill_after: Some(0),
+                ..InsidePart::default()
+            };
+            let mods = install_inside_mod("inside-item-spill", &part);
+            mod_platform::testing::with_mods(mods, || {
+                crate::game::native_entity_refs::tests::with_game(|game| {
+                    let _ = horizon_client::block_contact::HOOKS.set(super::BLOCK_CONTACT_HOOKS);
+                    game.world = horizon_client::world::World::new(game.res.facts().air, 1);
+                    let mut item = item_at_blocks(game);
+                    item.health = health;
+                    item.stack = horizon_client::item_data::parse_stack(
+                        r#"{id:"minecraft:bundle",count:1,components:{"minecraft:bundle_contents":[
+                            {id:"minecraft:stone",count:3},{id:"minecraft:diamond",count:1}]}}"#,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    game.dropped.clear();
+                    game.dropped.push(item);
+                    game.ticked_entities_through = game.next_entity.max(7);
+                    horizon_client::block_contact::in_level(Some("minecraft:overworld"), || {
+                        game.tick_items();
+                    });
+                    let mut left: Vec<_> = (game.dropped.iter())
+                        .map(|item| (item.stack.item.to_string(), item.stack.count))
+                        .collect();
+                    left.sort();
+                    let held = [("minecraft:diamond", 1), ("minecraft:stone", 3)];
+                    assert_eq!(left, held.map(|(id, count)| (id.to_string(), count)));
+                });
+            });
+        }
+    }
+
     /// A panicking part inside the item batch: the staged fire contains it, the
     /// lent level goes back, and the lifted row the batch holds returns to the
     /// level's list (arismoko/horizon#2194's and arismoko/horizon#2213's carrier discipline).
