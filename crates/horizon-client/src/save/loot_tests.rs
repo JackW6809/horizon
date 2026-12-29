@@ -882,6 +882,26 @@ fn a_full_chunks_block_entity_items_are_decoded_against_the_worlds_registry() {
     };
     assert_eq!(items(&saved), Some(Tag::List(vec![read(DECODED_EGG)])));
 
+    // A strict read, as crash recovery does before it rewrites a chunk, changes nothing.
+    let context = BackendContext {
+        registry: &registry,
+        biomes: &biomes,
+        tables: Some(&tables),
+        shape: LevelShape::OVERWORLD,
+    };
+    let mut rest = Chunk::empty(0, 0);
+    rest.set(1, 64, 2, chest.0);
+    decode_rest_strict(&saved, &mut rest, &context).expect("a lossless read");
+    let full = decode_saved_full_strict(&saved, &context).expect("a lossless read");
+    for chunk in [rest, full] {
+        assert_eq!(
+            chunk.saved.as_ref().unwrap().block_entity_sources[0]
+                .1
+                .get("Items"),
+            Some(&Tag::List(vec![read(OLD_EGG)]))
+        );
+    }
+
     // One without a position does not load, and is kept as saved.
     let lost = read(&format!(r#"{{id:"minecraft:chest",Items:[{OLD_EGG}]}}"#));
     let mut unplaced = saved.clone();
