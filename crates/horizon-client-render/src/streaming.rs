@@ -3761,6 +3761,8 @@ impl Streaming {
                     decorated.contains(&(x, z)) || chunks.contains_key(&(x, z))
                 });
             self.order_area = area;
+            // A chunk that was held back may be free to go now.
+            self.ready.reset();
             let ranges = Ranges {
                 center: self.center,
                 radius: self.radius,

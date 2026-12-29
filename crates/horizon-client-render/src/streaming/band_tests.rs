@@ -515,3 +515,52 @@ fn a_region_loads_a_chunk_at_once_while_its_jump_is_not_counted() {
     let others: Vec<_> = decorations.iter().filter(|c| !needed(c.0, c.1)).collect();
     assert!(others.is_empty(), "{others:?}");
 }
+
+/// A teleport confirmed while a pregeneration band is held ranks the view again. The chunks that
+/// frees are looked at in that update, as the scheduler's debug assertion checks.
+#[test]
+fn a_view_ranked_again_beside_a_band_leaves_no_chunk_behind() {
+    use horizon_world::worldgen::decoration_order::PlayerChunks;
+    const TO: Key = (1020, 0);
+    for decorated in [9, 25, 60] {
+        let generator = Arc::new(NotingGenerator::default());
+        let (mut streaming, mut world) = (streamer(&generator, 3), World::new(BlockStateId(0), 0));
+        let here = |chunks: PlayerChunks| (1, Some(chunks));
+        let other = |chunks: PlayerChunks| (2, Some(chunks));
+        let count = |s: &mut Streaming, players: &[(u32, Option<PlayerChunks>)]| {
+            s.count_moves(players.iter().copied(), |_| false);
+        };
+        // The two trade places. Together that would not grow the ticket map, one by one it does.
+        let on_the_way = |tickets, at| PlayerChunks { at, tickets };
+        count(&mut streaming, &[here((0, 0).into())]);
+        count(
+            &mut streaming,
+            &[here((0, 0).into()), other((1000, 0).into())],
+        );
+        let second = other(on_the_way((1000, 0), (0, 0)));
+        count(&mut streaming, &[here(on_the_way((0, 0), TO)), second]);
+        (streaming.center, streaming.radius) = (TO, 6);
+        streaming.set_band(Some(Band {
+            x0: 0,
+            x1: 0,
+            z0: 0,
+            z1: 0,
+            circle: None,
+        }));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut confirmed = false;
+        let inner = |at: i32| at - 4..=at + 4;
+        while !inner(TO.0).all(|x| inner(TO.1).all(|z| streaming.is_lit(x, z))) {
+            assert!(Instant::now() < deadline, "{:?}", streaming.stages());
+            if !confirmed && generator.decorations.lock().unwrap().len() >= decorated {
+                assert!(streaming.ready.columns().is_some(), "nothing was narrowed");
+                count(&mut streaming, &[here(TO.into()), second]);
+                assert!(streaming.decoration_order.outgrown(&streaming.alias));
+                confirmed = true;
+            }
+            let _ = streaming.update(&mut world);
+            streaming.wait(Duration::from_millis(1));
+        }
+        assert!(confirmed);
+    }
+}
