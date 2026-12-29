@@ -5404,10 +5404,17 @@ impl SaveDir {
         biomes: &Biomes,
     ) -> Result<usize> {
         biomes.ensure_saveable()?;
-        // Encoded below, a stand-in no longer tells what it is.
+        // Encoded below, a chunk no longer tells whether it is a stand-in: those are left out
+        // here, and the others replace whatever did not read.
         let (held, saved): (Vec<_>, Vec<_>) = chunks.iter().cloned().partition(|c| c.stand_in);
         for c in held {
             self.report_held_back(c.x, c.z);
+        }
+        {
+            let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
+            for c in &saved {
+                unread.remove(&(c.x, c.z));
+            }
         }
         let tables = self.tables.get().map(|t| &**t);
         let records = saved

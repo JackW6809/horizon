@@ -155,10 +155,14 @@ fn a_stand_in_is_not_written_over_a_record_that_may_be_whole() {
         world.read_entities(&mut chunk);
         chunk
     };
-    let save = |world: &Persistent<Empty>, chunk: Chunk| {
-        let chunk = Arc::new(chunk);
-        (world.save.save(&[chunk.clone()], assets.registry, &biomes)).unwrap();
-        (world.save.save_later(&[chunk], assets.registry, &biomes)).unwrap();
+    let save = |world: &Persistent<Empty>, chunk: &Chunk, later: bool| {
+        let chunks = [Arc::new(chunk.clone())];
+        let saved = if later {
+            world.save.save_later(&chunks, assets.registry, &biomes)
+        } else {
+            world.save.save(&chunks, assets.registry, &biomes)
+        };
+        saved.unwrap();
         world.save.flush().unwrap();
     };
     mode(0o000);
@@ -167,29 +171,37 @@ fn a_stand_in_is_not_written_over_a_record_that_may_be_whole() {
         let world = open();
         let chunk = stand_in(&world);
         // Saved before anything reads the record again, then after a load gets it.
-        save(&world, chunk.clone());
+        save(&world, &chunk, false);
+        save(&world, &chunk, true);
         mode(0o644);
         assert!(fs::read(&external).unwrap() == written, "written over");
         assert!(world.load(20, 20).is_some());
-        save(&world, chunk);
-        assert!(fs::read(&external).unwrap() == written, "written over");
+        for later in [false, true] {
+            save(&world, &chunk, later);
+            assert!(fs::read(&external).unwrap() == written, "written over");
+        }
 
-        let world = open();
-        let mut chunk = world.load(20, 20).unwrap();
-        mode(0o000);
-        assert!(world.save.raw_chunk(20, 20).is_none());
-        mode(0o644);
-        let gold = (assets.registry.default_state("minecraft:gold_block")).unwrap();
-        chunk.set(5, 70, 5, gold.0);
-        save(&world, chunk);
-        let saved = open().load(20, 20).unwrap();
-        assert_eq!(saved.get(5, 70, 5), gold.0, "the player's edit is lost");
-        assert_eq!(saved.get(1, 64, 2), chest);
+        for (later, block) in [
+            (false, "minecraft:gold_block"),
+            (true, "minecraft:diamond_block"),
+        ] {
+            let world = open();
+            let mut chunk = world.load(20, 20).unwrap();
+            mode(0o000);
+            assert!(world.load(20, 20).is_none());
+            mode(0o644);
+            let block = assets.registry.default_state(block).unwrap().0;
+            chunk.set(5, 70, 5, block);
+            save(&world, &chunk, later);
+            let saved = open().load(20, 20).unwrap();
+            assert_eq!(saved.get(5, 70, 5), block, "the player's edit is lost");
+            assert_eq!(saved.get(1, 64, 2), chest);
+        }
     }
     mode(0o644);
     fs::write(&external, b"not zlib").unwrap();
     let world = open();
     let chunk = stand_in(&world);
-    save(&world, chunk);
+    save(&world, &chunk, true);
     assert!(open().load(20, 20).is_some());
 }
