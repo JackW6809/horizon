@@ -75,11 +75,12 @@ pub fn drop_undecodable(record: &mut Tag, registry: &Registries) -> bool {
     changed
 }
 
-/// The value of component `key`, which a patch can name without its namespace.
-fn component<'a>(components: &'a mut Compound, key: &str) -> Option<&'a mut Tag> {
+/// The values of component `key`, which a patch can also name without its namespace, or both ways
+/// at once.
+fn component<'a>(components: &'a mut Compound, key: &'a str) -> impl Iterator<Item = &'a mut Tag> {
     components
         .iter_mut()
-        .find(|(id, _)| namespaced_eq(&id.to_string_lossy(), key))
+        .filter(move |(id, _)| namespaced_eq(&id.to_string_lossy(), key))
         .map(|(_, value)| value)
 }
 
@@ -99,6 +100,28 @@ fn book_title(title: &Tag) -> bool {
     matches!(title, Tag::String(title) if title.to_string_lossy().encode_utf16().count() <= 32)
 }
 
+/// `ItemEnchantments.CODEC`: an unknown id or a level out of range leaves the others.
+fn enchantment_levels(levels: &mut Tag, registry: &Registries) -> bool {
+    // A `levels` wrapper is the form before 1.21.5, which the item reader still takes.
+    let wrapped = matches!(levels.get("levels"), Some(Tag::Compound(_)));
+    let levels = if wrapped {
+        levels.get_mut("levels")
+    } else {
+        Some(levels)
+    };
+    let Some(Tag::Compound(levels)) = levels else {
+        return false;
+    };
+    // An emptied map stays: whether it equals the item's prototype, which a mod can change, is
+    // for `clean_stack` to say.
+    let before = levels.len();
+    levels.retain(|id, level| {
+        known(&id.to_string_lossy(), registry, "minecraft:enchantment")
+            && as_number(level).is_some_and(|level| (1..=255).contains(&level.int_value()))
+    });
+    levels.len() != before
+}
+
 /// One saved stack and the stacks its components hold.
 fn stack(tag: &mut Tag, registry: &Registries) -> bool {
     let Tag::Compound(stack_fields) = tag else {
@@ -112,26 +135,9 @@ fn stack(tag: &mut Tag, registry: &Registries) -> bool {
     };
     let mut changed = false;
     for key in ["minecraft:enchantments", "minecraft:stored_enchantments"] {
-        let Some(Tag::Compound(levels)) = component(components, key) else {
-            continue;
-        };
-        // A `levels` wrapper is the form before 1.21.5, which the item reader still takes.
-        let levels = if matches!(levels.get(&"levels".into()), Some(Tag::Compound(_))) {
-            let Some(Tag::Compound(inner)) = levels.get_mut(&"levels".into()) else {
-                continue;
-            };
-            inner
-        } else {
-            levels
-        };
-        // An emptied map stays: whether it equals the item's prototype, which a mod can change,
-        // is for `clean_stack` to say.
-        let before = levels.len();
-        levels.retain(|id, level| {
-            known(&id.to_string_lossy(), registry, "minecraft:enchantment")
-                && as_number(level).is_some_and(|level| (1..=255).contains(&level.int_value()))
-        });
-        changed |= levels.len() != before;
+        for levels in component(components, key) {
+            changed |= enchantment_levels(levels, registry);
+        }
     }
     // `TypedEntityData.codec(EntityType.CODEC)`: no registered `id`, no component.
     changed |= remove_unless(components, "minecraft:entity_data", |data| {
@@ -155,24 +161,27 @@ fn stack(tag: &mut Tag, registry: &Registries) -> bool {
 
 fn nested(components: &mut Compound, registry: &Registries) -> bool {
     let mut changed = false;
-    if let Some(Tag::List(entries)) = component(components, "minecraft:container") {
-        for entry in entries {
-            if let Some(item) = entry.get_mut("item") {
-                changed |= stack(item, registry);
-            }
+    for value in component(components, "minecraft:container") {
+        let Tag::List(entries) = value else { continue };
+        for item in entries.iter_mut().filter_map(|entry| entry.get_mut("item")) {
+            changed |= stack(item, registry);
         }
     }
     for key in ["minecraft:bundle_contents", "minecraft:charged_projectiles"] {
-        if let Some(Tag::List(items)) = component(components, key) {
+        for value in component(components, key) {
+            let Tag::List(items) = value else { continue };
             for item in items {
                 changed |= stack(item, registry);
             }
         }
     }
-    if let Some(item) = component(components, "minecraft:use_remainder") {
+    for item in component(components, "minecraft:use_remainder") {
         changed |= stack(item, registry);
     }
-    if let Some(Tag::Compound(sides)) = component(components, "minecraft:pot_decorations") {
+    for value in component(components, "minecraft:pot_decorations") {
+        let Tag::Compound(sides) = value else {
+            continue;
+        };
         for item in sides.values_mut() {
             changed |= stack(item, registry);
         }
@@ -275,6 +284,11 @@ mod tests {
             (
                 "{enchantments:{'null':1,sharpness:3}}",
                 "{enchantments:{sharpness:3}}",
+            ),
+            // Both names at once: the reader takes the later one.
+            (
+                "{enchantments:{sharpness:1},'minecraft:enchantments':{'null':1,mending:1}}",
+                "{enchantments:{sharpness:1},'minecraft:enchantments':{mending:1}}",
             ),
             (
                 "{'minecraft:enchantments':{levels:{'null':1,'minecraft:sharpness':3}}}",
