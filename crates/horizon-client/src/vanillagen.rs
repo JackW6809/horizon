@@ -1990,13 +1990,15 @@ impl ChunkGenerator for VanillaTerrain {
         if let Some(registry) = chunk.item_registry.take() {
             let mut pending = std::mem::take(&mut chunk.block_entities);
             for ([x, y, z], nbt) in &mut pending {
-                // One that does not decode is kept as saved.
+                // One that does not decode, or is packed, is kept as saved.
                 let block = chunk.block_name(*x, *y, *z);
                 if crate::structure_blocks::generated_block_entity(block, nbt).is_none() {
                     continue;
                 }
                 let mut record = Tag::Compound(std::mem::take(nbt));
-                drop_undecodable(&mut record, &registry);
+                if !crate::entity_nbt::flag(&record, "keepPacked") {
+                    drop_undecodable(&mut record, &registry);
+                }
                 if let Tag::Compound(record) = record {
                     *nbt = record;
                 }
