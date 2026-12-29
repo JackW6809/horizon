@@ -186,8 +186,10 @@ fn nested(components: &mut Compound, registry: &Registries) -> bool {
             }
         }
     }
-    for item in component(components, "minecraft:use_remainder") {
-        changed |= stack(item, registry);
+    for key in ["minecraft:use_remainder", "minecraft:sulfur_cube_content"] {
+        for item in component(components, key) {
+            changed |= stack(item, registry);
+        }
     }
     for value in component(components, "minecraft:pot_decorations") {
         let Tag::Compound(sides) = value else {
@@ -307,6 +309,32 @@ mod tests {
         // `TagParser.FLATTENED_CODEC`: the data as text.
         let text = item("'minecraft:entity_data':'{id:\"minecraft:bat\"}',");
         check(&text, &text);
+    }
+
+    /// Every component whose codec holds an `ItemStackTemplate`.
+    #[test]
+    fn stacks_inside_components_are_decoded_too() {
+        let bow = |levels: &str| {
+            format!(
+                "{{id:'minecraft:bow',count:1,components:{{'minecraft:enchantments':{{{levels}'minecraft:mending':1}}}}}}"
+            )
+        };
+        for (key, open, close) in [
+            ("container", "[{slot:0,item:", "}]"),
+            ("bundle_contents", "[", "]"),
+            ("charged_projectiles", "[", "]"),
+            ("use_remainder", "", ""),
+            ("sulfur_cube_content", "", ""),
+            ("pot_decorations", "{back:", "}"),
+        ] {
+            let item = |levels: &str| {
+                format!(
+                    "{{id:'minecraft:stone',count:1,components:{{'minecraft:{key}':{open}{}{close}}}}}",
+                    bow(levels)
+                )
+            };
+            check(&item("'minecraft:null':1,"), &item(""));
+        }
     }
 
     #[test]
