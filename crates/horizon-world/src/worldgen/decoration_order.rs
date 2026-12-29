@@ -68,13 +68,17 @@ impl DecorationOrder {
             self.ticket_capacity = grown_capacity(self.ticket_capacity, changed_chunks(old, new));
         }
         self.player = player;
-        let capacity = self.ticket_capacity.max(TICKET_SET_CAPACITY);
-        for (x, z) in order_with(center, radius, capacity) {
+        for (x, z) in order_with(center, radius, self.ticket_slots()) {
             if !decorated(x, z) {
                 self.rank.insert((x, z), self.next);
                 self.next += 1;
             }
         }
+    }
+
+    /// Slots of `PlayerTicketTracker.toUpdateFromLevel` after the moves so far.
+    pub fn ticket_slots(&self) -> u64 {
+        self.ticket_capacity.max(TICKET_SET_CAPACITY)
     }
 
     /// Rank a chunk that no ticket reached (forced or extra areas), after
