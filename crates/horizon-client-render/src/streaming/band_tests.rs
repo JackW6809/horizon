@@ -487,3 +487,25 @@ fn a_region_decorates_only_once_its_jump_is_counted() {
         assert!(turn(first) < turn(then), "{first:?} before {then:?}");
     }
 }
+
+/// A chunk a region's own thread waits for comes at once, though its jump is not counted yet: the
+/// server's tick that counts it may itself wait for the region.
+#[test]
+fn a_region_loads_a_chunk_at_once_while_its_jump_is_not_counted() {
+    let level = streamer(&Arc::new(NotingGenerator::default()), 3);
+    let (mut region, mut world) = (level.fork(), World::new(BlockStateId(0), 0));
+    (region.center, region.radius) = ((1000, 0), 3);
+    region.move_players([(1, Some((1000, 0)))].into_iter());
+    let _ = region.update(&mut world);
+    assert!(!region.decoration_order.settled());
+    assert!(region.load_full_chunk(&mut world, (1000, 0)));
+    let mut step = PumpColumn::Progress;
+    assert_eq!(
+        region.begin_full_column(&mut world, (1002, 0)),
+        FullColumnStart::Loading
+    );
+    while step == PumpColumn::Progress {
+        step = region.pump_column(&mut world, (1002, 0));
+    }
+    assert_eq!(step, PumpColumn::Ready);
+}

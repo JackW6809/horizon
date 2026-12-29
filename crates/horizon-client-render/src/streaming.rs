@@ -1379,6 +1379,8 @@ pub struct Streaming {
     /// radius it was last ranked for.
     decoration_order: DecorationOrder,
     order_area: Option<((i32, i32), i32)>,
+    /// A thread waits for a chunk ([`Self::pump_generation`]).
+    pumping: bool,
     /// What the queued jobs' priorities were computed from (`requeue`): the
     /// centre, the band, the extra areas, and the forced chunks.
     queue_basis: forced_ring::Basis,
@@ -2317,6 +2319,7 @@ impl Streaming {
             viewing: Default::default(),
             decoration_order: DecorationOrder::default(),
             order_area: None,
+            pumping: false,
             queue_basis: Default::default(),
             finishing: Default::default(),
             decorates: generator.decorates(),
@@ -3769,11 +3772,12 @@ impl Streaming {
             retain_decoration_order(&mut self.decoration_order, &ranges, &self.protos);
         }
         // Its features cannot be taken back, so nothing is decorated until the ranks are final:
-        // in a region, until the server has counted the move that led to them.
+        // in a region, until the server has counted the move that led to them. A thread that waits
+        // for a chunk now cannot wait for the server's tick too.
         if self.decorates
             && self.decorating < workers * 2 * scale
             && !self.protos.is_empty()
-            && self.decoration_order.settled()
+            && (self.pumping || self.decoration_order.settled())
         {
             // A wanted chunk holds back higher-ranked ones only if it can be
             // decorated: its 3x3 neighbourhood is (or will be) generated as
@@ -4739,7 +4743,9 @@ impl Streaming {
         let mut plan = self.plan_update(world);
         plan.sweep = false;
         plan.far.clear();
+        self.pumping = true;
         let (meshes, unloaded) = self.finish_update(world, plan);
+        self.pumping = false;
         debug_assert!(unloaded.is_empty());
         self.free(meshes);
     }
