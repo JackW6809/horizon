@@ -9292,7 +9292,7 @@ fn record_is_old(root: &NamedTag) -> bool {
         Some(Tag::Int(version)) => *version < 5122,
         _ => true,
     };
-    before_blending || root.tag.get("blending_data").is_some()
+    before_blending || matches!(root.tag.get("blending_data"), Some(Tag::Compound(_)))
 }
 
 /// `MobEffectInstance.Details` read under its effect's `id`, the
