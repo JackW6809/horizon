@@ -5376,7 +5376,8 @@ impl SaveDir {
             return Ok(together::with_edits(list.unwrap_or_default(), edits));
         }
     }
-    /// Write `chunks` into their region files and wait until they are on disk.
+    /// Write `chunks` into their region files and wait until they are on disk. Returns how many
+    /// were: a stand-in ([`Chunk::stand_in`]) is not.
     pub fn save(
         &self,
         chunks: &[Arc<Chunk>],
@@ -5414,7 +5415,7 @@ impl SaveDir {
             })
             .collect();
         self.queue_with_poi(Folder::Region, records, self.poi_snapshots(&saved), true)?;
-        Ok(chunks.len())
+        Ok(saved.len())
     }
     /// The writer registers each POI snapshot with the same sequence as its
     /// terrain. Only the terrain actually persisted may publish these claims.
@@ -5454,7 +5455,7 @@ impl SaveDir {
             .collect()
     }
     /// `save` on the writer thread: returns before the files are written;
-    /// loads see the chunks meanwhile.
+    /// loads see the chunks meanwhile. Counts the chunks queued, so no stand-in.
     pub fn save_later(
         &self,
         chunks: &[Arc<Chunk>],
@@ -5548,7 +5549,7 @@ impl SaveDir {
             false,
             fence,
         )?;
-        Ok(chunks.len())
+        Ok(chunks.iter().filter(|c| !c.stand_in).count())
     }
     /// Write the entity chunks (`EntityStorage`): an empty list deletes it.
     pub fn save_entities(&self, chunks: Vec<((i32, i32), Vec<Tag>)>) -> Result<()> {

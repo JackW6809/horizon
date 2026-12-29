@@ -787,7 +787,8 @@ impl Game<'_> {
         if let Some(census) = &mut census {
             if ok {
                 for entry in census {
-                    if matches!(entry.0, Place::Chunk { cx, cz, .. } if self.world.modified.contains(&(cx, cz)))
+                    if matches!(entry.0, Place::Chunk { cx, cz, .. }
+                        if self.world.modified.contains(&(cx, cz)) && !self.is_stand_in((cx, cz)))
                     {
                         self.publish_provenance_census(Pass::Save, std::slice::from_ref(entry));
                     }
