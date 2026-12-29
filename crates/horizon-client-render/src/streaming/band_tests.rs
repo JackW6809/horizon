@@ -489,10 +489,11 @@ fn a_region_decorates_only_once_its_jump_is_counted() {
 }
 
 /// A chunk a region's own thread waits for comes at once, though its jump is not counted yet: the
-/// server's tick that counts it may itself wait for the region.
+/// server's tick that counts it may itself wait for the region. The rest of the view still waits.
 #[test]
 fn a_region_loads_a_chunk_at_once_while_its_jump_is_not_counted() {
-    let level = streamer(&Arc::new(NotingGenerator::default()), 3);
+    let generator = Arc::new(NotingGenerator::default());
+    let level = streamer(&generator, 3);
     let (mut region, mut world) = (level.fork(), World::new(BlockStateId(0), 0));
     (region.center, region.radius) = ((1000, 0), 3);
     region.move_players([(1, Some((1000, 0)))].into_iter());
@@ -509,4 +510,8 @@ fn a_region_loads_a_chunk_at_once_while_its_jump_is_not_counted() {
         step = region.pump_column(&mut world, (1010, 0));
     }
     assert_eq!(step, PumpColumn::Ready);
+    let decorations = generator.decorations.lock().unwrap();
+    let needed = |x: i32, z: i32| (x - 1000).abs().min((x - 1010).abs()).max(z.abs()) <= 2;
+    let others: Vec<_> = decorations.iter().filter(|c| !needed(c.0, c.1)).collect();
+    assert!(others.is_empty(), "{others:?}");
 }

@@ -1379,8 +1379,8 @@ pub struct Streaming {
     /// radius it was last ranked for.
     decoration_order: DecorationOrder,
     order_area: Option<((i32, i32), i32)>,
-    /// A thread waits for a chunk ([`Self::pump_generation`]).
-    pumping: bool,
+    /// The chunk a thread waits for ([`Self::pump_generation`]).
+    pumping: Option<(i32, i32)>,
     /// What the queued jobs' priorities were computed from (`requeue`): the
     /// centre, the band, the extra areas, and the forced chunks.
     queue_basis: forced_ring::Basis,
@@ -2319,7 +2319,7 @@ impl Streaming {
             viewing: Default::default(),
             decoration_order: DecorationOrder::default(),
             order_area: None,
-            pumping: false,
+            pumping: None,
             queue_basis: Default::default(),
             finishing: Default::default(),
             decorates: generator.decorates(),
@@ -3775,11 +3775,19 @@ impl Streaming {
         }
         // Its features cannot be taken back, so nothing is decorated until the ranks are final:
         // in a region, until the server has counted the move that led to them. A thread that waits
-        // for a chunk now cannot wait for the server's tick too.
+        // for a chunk now cannot wait for the server's tick too: what that chunk and its light
+        // need, those within two of it, is decorated, and nothing else.
+        let unsettled = |_: &(i32, i32)| !self.decoration_order.settled(&self.alias);
+        let needed: Option<FxHashSet<(i32, i32)>> = self.pumping.filter(unsettled).map(|(x, z)| {
+            (-2..=2)
+                .flat_map(|dz| (-2..=2).map(move |dx| (x + dx, z + dz)))
+                .map(|(x, z)| self.stored(x, z))
+                .collect()
+        });
         if self.decorates
             && self.decorating < workers * 2 * scale
             && !self.protos.is_empty()
-            && (self.pumping || self.decoration_order.settled(&self.alias))
+            && (needed.is_some() || self.decoration_order.settled(&self.alias))
         {
             // A wanted chunk holds back higher-ranked ones only if it can be
             // decorated: its 3x3 neighbourhood is (or will be) generated as
@@ -3804,6 +3812,7 @@ impl Streaming {
                 }
                 .waits_for(x, z)
             };
+            let columns = needed.as_ref().or(self.ready.columns());
             // Out for the call: ranking reads the streamer's ranges.
             let mut order = std::mem::take(&mut self.decoration_order);
             let mut wanted = {
@@ -3819,7 +3828,7 @@ impl Streaming {
                 };
                 decoration_queue(
                     &mut order,
-                    present_protos(&self.protos, self.ready.columns()).filter(|&(x, z)| {
+                    present_protos(&self.protos, columns).filter(|&(x, z)| {
                         !self.decorated.contains(&(x, z))
                             && !world.chunks.contains_key(&(x, z))
                             && (ranges.in_range(x, z, 2) || ranges.near_finished(x, z, 1))
@@ -3828,7 +3837,9 @@ impl Streaming {
                 )
             };
             self.decoration_order = order;
-            self.ready.looked_at();
+            if needed.is_none() {
+                self.ready.looked_at();
+            }
             if !wanted.is_empty() {
                 // Most wanted chunks are blocked, and the same neighbours are
                 // asked about for each of them: what `waits_for` says is kept for
@@ -3852,7 +3863,8 @@ impl Streaming {
                             if let Some(&known) = waiting.borrow().get(&(nx, nz)) {
                                 return known;
                             }
-                            let known = waits_for(self, nx, nz);
+                            let known = needed.as_ref().is_none_or(|n| n.contains(&(nx, nz)))
+                                && waits_for(self, nx, nz);
                             waiting.borrow_mut().insert((nx, nz), known);
                             known
                         })
@@ -4744,13 +4756,13 @@ impl Streaming {
     }
     // Pump the existing generation queue. Keep unloads for the
     // normal owner update, which saves entities and notifies mods.
-    fn pump_generation(&mut self, world: &mut World) {
+    fn pump_generation(&mut self, world: &mut World, key: (i32, i32)) {
         let mut plan = self.plan_update(world);
         plan.sweep = false;
         plan.far.clear();
-        self.pumping = true;
+        self.pumping = Some(key);
         let (meshes, unloaded) = self.finish_update(world, plan);
-        self.pumping = false;
+        self.pumping = None;
         debug_assert!(unloaded.is_empty());
         self.free(meshes);
     }
@@ -4763,7 +4775,7 @@ impl Streaming {
         if self.paused || self.aborted_or_emergency() {
             return PumpColumn::Failed;
         }
-        self.pump_generation(world);
+        self.pump_generation(world, key);
         if self.full_column_ready(world, key) {
             return PumpColumn::Ready;
         }
@@ -4860,7 +4872,7 @@ impl Streaming {
             if self.aborted_or_emergency() {
                 break;
             }
-            self.pump_generation(world);
+            self.pump_generation(world, key);
             if world.chunks.contains_key(&key) {
                 return true;
             }
