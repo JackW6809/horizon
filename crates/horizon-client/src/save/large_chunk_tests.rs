@@ -157,6 +157,7 @@ fn a_stand_in_is_not_written_over_a_record_that_may_be_whole() {
     };
     let save = |world: &Persistent<Empty>, chunk: Chunk| {
         let chunk = Arc::new(chunk);
+        (world.save.save(&[chunk.clone()], assets.registry, &biomes)).unwrap();
         (world.save.save_later(&[chunk], assets.registry, &biomes)).unwrap();
         world.save.flush().unwrap();
     };

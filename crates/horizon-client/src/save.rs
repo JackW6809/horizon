@@ -5404,8 +5404,13 @@ impl SaveDir {
         biomes: &Biomes,
     ) -> Result<usize> {
         biomes.ensure_saveable()?;
+        // Encoded below, a stand-in no longer tells what it is.
+        let (held, saved): (Vec<_>, Vec<_>) = chunks.iter().cloned().partition(|c| c.stand_in);
+        for c in held {
+            self.report_held_back(c.x, c.z);
+        }
         let tables = self.tables.get().map(|t| &**t);
-        let records = chunks
+        let records = saved
             .iter()
             .map(|c| {
                 let blending = self.calculated_blending(c.x, c.z);
@@ -5428,7 +5433,7 @@ impl SaveDir {
                 )
             })
             .collect();
-        self.queue_with_poi(Folder::Region, records, self.poi_snapshots(chunks), true)?;
+        self.queue_with_poi(Folder::Region, records, self.poi_snapshots(&saved), true)?;
         Ok(chunks.len())
     }
     /// The writer registers each POI snapshot with the same sequence as its

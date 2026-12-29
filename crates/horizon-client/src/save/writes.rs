@@ -325,9 +325,12 @@ impl SaveDir {
         });
         drop(unread);
         for (x, z) in kept {
-            let why = "its saved record did not read and is kept";
-            crate::chunk_io::report_save_failure(&self.root, x, z, &why);
+            self.report_held_back(x, z);
         }
+    }
+    pub(super) fn report_held_back(&self, x: i32, z: i32) {
+        let why = "its saved record did not read and is kept";
+        crate::chunk_io::report_save_failure(&self.root, x, z, &why);
     }
     #[cfg(test)]
     pub(super) fn register(
