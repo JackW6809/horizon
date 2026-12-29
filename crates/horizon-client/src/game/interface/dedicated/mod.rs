@@ -3719,7 +3719,7 @@ impl Game<'_> {
     }
 
     /// [`Self::update_dedicated_streaming`] for a view pass, which comes after the level's turn:
-    /// `count_left_out_players` has counted its players. Who came since waits for the next turn.
+    /// `players_left_levels` has counted its players. Who came since waits for the next turn.
     pub(super) fn update_viewed_streaming(&mut self) {
         if self.level_has_players(self.dim)
             && let Some(host) = self.lan.as_ref()

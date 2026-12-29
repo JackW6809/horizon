@@ -1823,7 +1823,7 @@ impl Game<'_> {
                 break;
             }
             if let Some(turn) = all.iter().position(|&d| d == dim) {
-                self.count_left_out_players(&all[turns..turn]);
+                self.players_left_levels(&all[turns..turn]);
                 turns = turn + 1;
             }
             #[cfg(feature = "state-digest")]
@@ -1915,7 +1915,7 @@ impl Game<'_> {
             let _span = horizon_client::spans::guard("idle_borders");
             result = self.tick_idle_borders(&order);
         }
-        self.count_left_out_players(&all[turns..]);
+        self.players_left_levels(&all[turns..]);
         // Finish unloading even if the empty server paused before the workers finished.
         if result.is_ok() {
             result = self.drain_idle_levels(&order);
@@ -2329,7 +2329,7 @@ impl Game<'_> {
     /// `ServerLevel.tick` does with nobody there too. Mostly they are gone, and whoever comes back
     /// joins, and does not jump there from where they left; but a level before it may just have
     /// sent some back, who can leave again before it is ticked.
-    fn count_left_out_players(&mut self, left_out: &[Dim]) {
+    fn players_left_levels(&mut self, left_out: &[Dim]) {
         let rule = self.spectators_generate_chunks();
         let Some(host) = self.lan.as_ref() else {
             return;
