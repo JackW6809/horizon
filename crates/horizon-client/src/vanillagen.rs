@@ -182,8 +182,22 @@ impl ResidentProto {
         column
     }
 }
+/// Puts the pieces of `start` in the `saved` start they were loaded from.
+fn update_pieces(saved: &mut Compound, start: Tag) {
+    let (Some(Tag::List(old)), Tag::Compound(mut start)) = (saved.get(&"Children".into()), start)
+    else {
+        return;
+    };
+    // Fewer pieces: a start that did not load whole, which only its saved form still has.
+    if let Some(new @ Tag::List(_)) = start.remove(&"Children".into())
+        && matches!(&new, Tag::List(new) if new.len() == old.len())
+    {
+        saved.insert("Children".into(), new);
+    }
+}
 /// An upgrading chunk keeps the structure data it was saved with, and takes a new start only
-/// when that lies in the upgrade's height (`ProtoChunk.setStartForStructure`).
+/// when that lies in the upgrade's height (`ProtoChunk.setStartForStructure`). The saved starts
+/// take what decoration changed in their pieces, such as a mineshaft's placed spawner.
 fn keep_old_structures(column: &mut Chunk, saved: &[(Arc<str>, (i32, i32))]) {
     for reference in saved {
         if !column.structure_refs.contains(reference) {
@@ -191,12 +205,14 @@ fn keep_old_structures(column: &mut Chunk, saved: &[(Arc<str>, (i32, i32))]) {
         }
     }
     let starts = std::mem::take(&mut column.structure_starts);
-    let new: Vec<_> = starts
+    let starts: Vec<_> = starts
         .iter()
-        .filter(|s| s.bounding_box.min[1] >= -64 && s.bounding_box.max[1] <= -1)
-        .filter_map(|s| Some((s.name.as_str(), s.save()?)))
+        .filter_map(|s| {
+            let fits = s.bounding_box.min[1] >= -64 && s.bounding_box.max[1] <= -1;
+            Some((s.name.as_str(), fits, s.save()?))
+        })
         .collect();
-    if new.is_empty() {
+    if starts.is_empty() {
         return;
     }
     let extras = Arc::make_mut(column.saved.get_or_insert_default());
@@ -208,8 +224,15 @@ fn keep_old_structures(column: &mut Chunk, saved: &[(Arc<str>, (i32, i32))]) {
     if let Some(Tag::Compound(structures)) = extras.root.get_mut(&"structures".into()) {
         compound(structures, "starts");
         if let Some(Tag::Compound(kept)) = structures.get_mut(&"starts".into()) {
-            for (name, start) in new {
-                kept.entry(name.into()).or_insert(start);
+            for (name, fits, start) in starts {
+                match kept.get_mut(&name.into()) {
+                    Some(Tag::Compound(saved)) => update_pieces(saved, start),
+                    Some(_) => {}
+                    None if fits => {
+                        kept.insert(name.into(), start);
+                    }
+                    None => {}
+                }
             }
         }
     }

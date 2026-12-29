@@ -34,7 +34,7 @@ pub struct SavedOldWorld {
     single: Mutex<HashMap<(i32, i32), ([u64; 16], [u64; 16])>>,
     /// Each old chunk's blending data, its border columns calculated.
     blending: Mutex<HashMap<(i32, i32), Option<Arc<BlendingData>>>>,
-    kept_biomes: Mutex<HashMap<(i32, i32), Option<Arc<BiomeChunk<BiomeId>>>>>,
+    kept_biomes: Mutex<HashMap<(i32, i32), Arc<BiomeChunk<BiomeId>>>>,
 }
 impl SavedOldWorld {
     pub fn new(
@@ -235,7 +235,7 @@ impl OldWorld for SavedOldWorld {
             return None;
         }
         if let Some(found) = self.kept_biomes.lock().unwrap().get(&(x, z)) {
-            return found.clone();
+            return Some(found.clone());
         }
         // Once its noise biomes are made they are never sampled again.
         let kept = self
@@ -266,13 +266,14 @@ impl OldWorld for SavedOldWorld {
                 })
                 .ok()?;
             Some(Arc::new(biomes))
-        });
+        })?;
+        // A chunk still to be upgraded has none yet, but will once it is saved: not kept.
         let mut cache = self.kept_biomes.lock().unwrap();
         if cache.len() > 4096 {
             cache.clear();
         }
         cache.insert((x, z), made.clone());
-        made
+        Some(made)
     }
     fn upgrading_biomes(&self, x: i32, z: i32) -> Option<Vec<[Option<BiomeId>; 64]>> {
         if !self.is_old(x, z) {

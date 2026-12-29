@@ -817,31 +817,11 @@ fn an_old_chunk_without_blocks_gets_new_biomes() {
         name: Default::default(),
         tag: Tag::compound([("DataVersion", Tag::Int(2586)), ("Level", level)]),
     };
-    let generate = |saved: bool| {
-        let (folder, save, generator) = saved_world(&record, &resources);
-        if saved {
-            let kept = save.saved_noise_biomes(0, 0, resources.assets.registry, &resources.biomes);
-            assert!(kept.is_some(), "no biomes in the upgraded record");
-        } else {
-            let region = folder.path().join("dimensions/minecraft/overworld/region");
-            std::fs::remove_file(region.join("r.0.0.mca")).expect("no save");
-        }
-        let old = crate::old_world::SavedOldWorld::new(
-            save,
-            resources.assets.clone(),
-            resources.biomes.clone(),
-            generator.inner.generator_data().clone(),
-        );
-        generator.inner.set_old_world(Arc::new(old));
-        let mut worker = generator.worker();
-        let mut around: [Proto; 9] = std::array::from_fn(|i| {
-            generator.proto(&mut worker, i as i32 % 3 - 1, i as i32 / 3 - 1)
-        });
-        generator.decorate(&mut worker, &mut around);
-        let [_, _, _, _, center, ..] = around;
-        generator.finish(center)
-    };
-    let (chunk, fresh) = (generate(true), generate(false));
+    let (_folder, save, _) = saved_world(&record, &resources);
+    let kept = save.saved_noise_biomes(0, 0, resources.assets.registry, &resources.biomes);
+    assert!(kept.is_some(), "no biomes in the upgraded record");
+    let [chunk, _] = generated_with_east(&record, &resources, true);
+    let [fresh, _] = generated_with_east(&record, &resources, false);
     for y in -64..320 {
         for (x, z) in (0..16).flat_map(|x| (0..16).map(move |z| (x, z))) {
             let name = |chunk: &Chunk| resources.biomes.get(chunk.biome(x, y, z)).name.clone();
@@ -850,26 +830,67 @@ fn an_old_chunk_without_blocks_gets_new_biomes() {
     }
 }
 
-/// The chunk and the new land beside it read the same biomes: both take it for an upgrading one
-/// or neither does, also when its retrogen is unreadable.
+/// Chunk 0, 0 of `record`'s world, or of the same world without that save, and the new chunk
+/// east of it.
+fn generated_with_east(record: &NamedTag, resources: &Resources, saved: bool) -> [Chunk; 2] {
+    let (folder, save, generator) = saved_world(record, resources);
+    if !saved {
+        let region = folder.path().join("dimensions/minecraft/overworld/region");
+        std::fs::remove_file(region.join("r.0.0.mca")).expect("no save");
+    }
+    let old = crate::old_world::SavedOldWorld::new(
+        save,
+        resources.assets.clone(),
+        resources.biomes.clone(),
+        generator.inner.generator_data().clone(),
+    );
+    generator.inner.set_old_world(Arc::new(old));
+    let mut worker = generator.worker();
+    let mut around: [Proto; 9] =
+        std::array::from_fn(|i| generator.proto(&mut worker, i as i32 % 3 - 1, i as i32 / 3 - 1));
+    generator.decorate(&mut worker, &mut around);
+    let [_, _, _, _, center, east, ..] = around;
+    [generator.finish(center), generator.finish(east)]
+}
+
+/// Makes every saved biome of `record` mushroom fields, which the seed has nowhere near.
+fn use_mushroom_fields(record: &mut NamedTag) {
+    let Some(Tag::List(sections)) = record.tag.get_mut("sections") else {
+        panic!("sections");
+    };
+    for section in sections {
+        let Tag::Compound(section) = section else {
+            panic!("a section");
+        };
+        let palette = Tag::List(vec![Tag::String("minecraft:mushroom_fields".into())]);
+        section.remove(&"biomes".into());
+        section.insert("noise_biomes".into(), Tag::compound([("palette", palette)]));
+    }
+}
+
+/// The biome of every block of a chunk, by y, z and x.
+fn biome_names(chunk: &Chunk, biomes: &Biomes) -> Vec<String> {
+    (-64..320)
+        .flat_map(|y| (0..256).map(move |i| (i & 15, y, i >> 4)))
+        .map(|(x, y, z)| biomes.get(chunk.biome(x, y, z)).name.clone())
+        .collect()
+}
+
+/// Saved blocks are upgraded with their saved biomes even when the retrogen is unreadable, and
+/// the new land beside them reads the same ones. Without blocks both are new.
 #[test]
 #[ignore = "daily"]
 fn an_unreadable_retrogen_upgrades_only_saved_blocks() {
     let resources = resources();
     let (registry, biomes) = (resources.assets.registry, &resources.biomes);
-    let shape = crate::chunk::LevelShape::OVERWORLD;
-    for (blocks, retrogen, upgrading) in [
-        (true, Some(Tag::Compound(Default::default())), true),
-        (false, Some(Tag::Compound(Default::default())), false),
-        (true, None, false),
-    ] {
-        let mut record = old_record(registry, biomes, shape);
+    let record = |blocks: bool, readable: bool| {
+        let mut record = old_record(registry, biomes, crate::chunk::LevelShape::OVERWORLD);
+        use_mushroom_fields(&mut record);
         let Tag::Compound(root) = &mut record.tag else {
             panic!("a compound");
         };
-        root.remove(&"retrogen".into());
-        if let Some(retrogen) = retrogen {
-            root.insert("retrogen".into(), retrogen);
+        if !readable {
+            root.insert("retrogen".into(), Tag::Compound(Default::default()));
         }
         let Some(Tag::List(sections)) = root.get_mut(&"sections".into()) else {
             panic!("sections");
@@ -878,18 +899,119 @@ fn an_unreadable_retrogen_upgrades_only_saved_blocks() {
             let Tag::Compound(section) = section else {
                 panic!("a section");
             };
-            let palette = Tag::List(vec![Tag::String("minecraft:mushroom_fields".into())]);
-            section.insert("noise_biomes".into(), Tag::compound([("palette", palette)]));
             if !blocks {
                 section.remove(&"block_states".into());
             }
         }
-        let (_folder, save, _) = saved_world(&record, &resources);
-        let proto = save.load_proto(0, 0, registry, biomes);
-        assert_eq!(proto.is_some_and(|p| p.retrogen.is_some()), upgrading);
-        let saved = save.saved_noise_biomes(0, 0, registry, biomes);
-        assert_eq!(saved.expect("noise biomes").upgrading, upgrading);
-    }
+        record
+    };
+    let names = |chunks: [Chunk; 2]| chunks.map(|chunk| biome_names(&chunk, biomes));
+
+    let [center, east] = names(generated_with_east(&record(true, false), &resources, true));
+    assert!(center.contains(&"minecraft:mushroom_fields".into()));
+    assert!(east.contains(&"minecraft:mushroom_fields".into()));
+    let readable = names(generated_with_east(&record(true, true), &resources, true));
+    assert!(center == readable[0], "the chunk itself");
+    assert!(east == readable[1], "the new land beside it");
+
+    let empty = record(false, false);
+    let [center, _] = names(generated_with_east(&empty, &resources, true));
+    let [fresh, _] = names(generated_with_east(&empty, &resources, false));
+    assert!(center == fresh, "a chunk without blocks");
+}
+
+/// New land generated after the old chunk beside it finished reads the biomes it was saved with,
+/// in the session that upgraded it as in the next one.
+#[test]
+#[ignore = "daily"]
+fn new_land_reads_the_biomes_of_a_chunk_upgraded_this_session() {
+    let resources = resources();
+    let (registry, biomes) = (resources.assets.registry, &resources.biomes);
+    let mut record = old_record(registry, biomes, crate::chunk::LevelShape::OVERWORLD);
+    use_mushroom_fields(&mut record);
+    let world = |record: &NamedTag| {
+        let (folder, save, generator) = saved_world(record, &resources);
+        let old = crate::old_world::SavedOldWorld::new(
+            save.clone(),
+            resources.assets.clone(),
+            resources.biomes.clone(),
+            generator.inner.generator_data().clone(),
+        );
+        generator.inner.set_old_world(Arc::new(old));
+        (folder, save, generator)
+    };
+    // Above the blended height: below it vanilla too gives other biomes in the next session
+    // (`BlendingData.getBiomeColumn` reads a finished chunk's differently).
+    let east = |generator: &Persistent<VanillaTerrain>| {
+        let chunk = generator.finish(generator.proto(&mut generator.worker(), 1, 0));
+        biome_names(&chunk, biomes).split_off((64 + 264) * 256)
+    };
+    let (_folder, save, generator) = world(&record);
+    let mut worker = generator.worker();
+    let mut around: [Proto; 9] =
+        std::array::from_fn(|i| generator.proto(&mut worker, i as i32 % 3 - 1, i as i32 / 3 - 1));
+    generator.decorate(&mut worker, &mut around);
+    let [_, _, _, _, center, ..] = around;
+    generator.save_finished(generator.finish(center));
+    // As after playing on: the generator no longer has the biomes of the upgrade at hand.
+    generator.inner.generator.forget_samples_of(&|_, _| true);
+    let same_session = east(&generator);
+
+    let saved = save.raw_chunk(0, 0).expect("saved");
+    let (_folder, _, next) = world(&saved);
+    let next_session = east(&next);
+    assert!(next_session.contains(&"minecraft:mushroom_fields".into()));
+    assert!(same_session == next_session);
+}
+
+/// `MineShaftCorridor.hasPlacedSpider` is saved once decoration places the spawner, so that the
+/// next chunk the corridor reaches places no second one.
+#[test]
+#[ignore = "daily"]
+fn a_resumed_old_chunk_saves_what_its_structure_pieces_placed() {
+    let resources = resources();
+    let read = |input: &str| horizon_core::nbt::parse_snbt(input).unwrap().0;
+    let mut record = old_record(
+        resources.assets.registry,
+        &resources.biomes,
+        crate::chunk::LevelShape::OVERWORLD,
+    );
+    let Tag::Compound(root) = &mut record.tag else {
+        panic!("a compound");
+    };
+    // At its target before its decoration: no retrogen is left.
+    root.remove(&"retrogen".into());
+    root.insert("status".into(), Tag::String("minecraft:terrain".into()));
+    root.insert(
+        "structures".into(),
+        read(
+            r#"{References:{},starts:{"minecraft:mineshaft":{id:"minecraft:mineshaft",ChunkX:0,ChunkZ:0,references:2,Children:[{id:"minecraft:mscorridor",BB:[I;4,20,1,6,22,10],O:0,GD:1,MST:0,hr:0b,sc:1b,hps:0b,Num:2}]}}}"#,
+        ),
+    );
+    let (_folder, save, generator) = saved_world(&record, &resources);
+    let mut worker = generator.worker();
+    let mut around: [Proto; 9] =
+        std::array::from_fn(|i| generator.proto(&mut worker, i as i32 % 3 - 1, i as i32 / 3 - 1));
+    generator.decorate(&mut worker, &mut around);
+    let [_, _, _, _, center, ..] = around;
+    generator.save_finished(generator.finish(center));
+
+    let saved = save.raw_chunk(0, 0).expect("record").tag;
+    let Some(Tag::List(block_entities)) = saved.get("block_entities") else {
+        panic!("block entities");
+    };
+    let spawner = Some(&Tag::String("minecraft:mob_spawner".into()));
+    assert!(block_entities.iter().any(|b| b.get("id") == spawner));
+    let start = (saved.get("structures"))
+        .and_then(|s| s.get("starts"))
+        .and_then(|s| s.get("minecraft:mineshaft"))
+        .expect("the start");
+    assert_eq!(start.get("references"), Some(&Tag::Int(2)));
+    let Some(Tag::List(pieces)) = start.get("Children") else {
+        panic!("pieces");
+    };
+    assert_eq!(pieces.len(), 1);
+    assert_eq!(pieces[0].get("hps"), Some(&Tag::Byte(1)));
 }
 
 /// Every name in a record: compound keys and strings.
