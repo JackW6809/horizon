@@ -3747,14 +3747,15 @@ impl Streaming {
         // vanilla's order: decoration is order dependent where write regions
         // overlap (see `DecorationOrder`).
         let workers = self.workers;
-        if self.decorates && self.order_area != Some((self.center, self.radius)) {
+        let area = Some((self.center, self.radius));
+        if self.decorates && (self.order_area != area || self.decoration_order.outgrown()) {
             let (decorated, chunks) = (&self.decorated, &world.chunks);
             // The render distance is the server view distance in singleplayer.
             self.decoration_order
                 .reassign(self.center, self.radius, |x, z| {
                     decorated.contains(&(x, z)) || chunks.contains_key(&(x, z))
                 });
-            self.order_area = Some((self.center, self.radius));
+            self.order_area = area;
             let ranges = Ranges {
                 center: self.center,
                 radius: self.radius,
@@ -4607,13 +4608,17 @@ impl Streaming {
     fn in_range(&self, x: i32, z: i32, margin: i32) -> bool {
         self.ranges().in_range(x, z, margin)
     }
-    /// The chunks the level's players are in, every tick (see [`DecorationOrder::move_players`]).
-    pub fn move_players(
+    /// See [`DecorationOrder::move_players`].
+    pub fn move_players(&mut self, here: impl Iterator<Item = (u32, Option<(i32, i32)>)>) {
+        self.decoration_order.move_players(here);
+    }
+    /// See [`DecorationOrder::count_moves`].
+    pub fn count_moves(
         &mut self,
         here: impl Iterator<Item = (u32, Option<(i32, i32)>)>,
         gone: impl Fn(u32) -> bool,
     ) {
-        self.decoration_order.move_players(here, gone);
+        self.decoration_order.count_moves(here, gone);
     }
     /// See [`DecorationOrder::ticket_slots`].
     pub fn ticket_slots(&self) -> u64 {

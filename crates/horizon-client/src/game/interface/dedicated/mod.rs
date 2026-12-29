@@ -3572,7 +3572,8 @@ impl Game<'_> {
     }
 
     /// Where the level's players are now, for the size of its ticket map. A region knows its own
-    /// players; the server's game also knows who left the level, from it or from a region.
+    /// players; the server's game also knows who left the level, from it or from a region, and
+    /// counts everybody's moves, once a tick.
     fn move_ticket_players(&mut self) {
         let Some(host) = self.lan.as_ref() else {
             return;
@@ -3583,10 +3584,13 @@ impl Game<'_> {
                 .flat_map(|(_, set)| set.games.iter())
                 .any(|slot| slot.players.iter().any(|p| p.conn == conn))
         };
-        let in_region = self.regions.link.is_some();
-        let gone = |conn| !in_region && (!host.hub.away.contains(&conn) || elsewhere(conn));
+        let gone = |conn| !host.hub.away.contains(&conn) || elsewhere(conn);
         let here = host.loading_players(self.spectators_generate_chunks());
-        self.streaming.move_players(here, gone);
+        if self.regions.link.is_some() {
+            self.streaming.move_players(here);
+        } else {
+            self.streaming.count_moves(here, gone);
+        }
     }
 
     fn spectators_generate_chunks(&self) -> bool {
@@ -5374,9 +5378,11 @@ mod tests {
             game.update_dedicated_streaming();
             let mut region = game.streaming.fork();
             let here = |x| [(12, Some((0, 0))), (13, Some((x, 0)))].into_iter();
-            region.move_players(here(40), |_| false);
+            region.move_players(here(40));
+            game.update_dedicated_streaming();
             assert_eq!(region.ticket_slots(), 8192, "nobody moved");
-            region.move_players(here(1000), |_| false);
+            region.move_players(here(1000));
+            game.update_dedicated_streaming();
             assert_eq!(
                 game.streaming.ticket_slots(),
                 16_384,

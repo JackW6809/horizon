@@ -41,6 +41,18 @@ pub struct DecorationOrder {
     rank: FxHashMap<(i32, i32), u64>,
     next: u64,
     tickets: Arc<Mutex<PlayerTickets>>,
+    /// The batch this part's latest moves are counted in.
+    batch: u64,
+    ranked: Option<Ranked>,
+}
+
+/// What [`DecorationOrder::reassign`] ranked last.
+struct Ranked {
+    center: (i32, i32),
+    radius: i32,
+    /// The batch of moves that led to it, and the ticket map's slots as known then.
+    batch: u64,
+    slots: u64,
 }
 
 /// A level's players and what their moves made of its ticket map.
@@ -48,18 +60,28 @@ pub struct DecorationOrder {
 struct PlayerTickets {
     /// The chunk each player was in last ([`DecorationOrder::move_players`]).
     players: FxHashMap<u32, (i32, i32)>,
-    /// Slots of `PlayerTicketTracker.toUpdateFromLevel`, once above
-    /// [`TICKET_SET_CAPACITY`]. It is only ever `clear`ed, so it never shrinks.
-    capacity: u64,
+    /// The chunks with a player when moves were counted last, sorted, each once.
+    counted: Vec<(i32, i32)>,
+    /// How many batches of moves were counted: one a tick.
+    batches: u64,
+    /// The batches that grew `PlayerTicketTracker.toUpdateFromLevel`, and its slots from then on.
+    /// The map is only ever `clear`ed, so it never shrinks.
+    sizes: Vec<(u64, u64)>,
 }
 
 impl PlayerTickets {
-    /// The chunks with a player, sorted, each once.
-    fn chunks(&self) -> Vec<(i32, i32)> {
-        let mut chunks: Vec<_> = self.players.values().copied().collect();
-        chunks.sort_unstable();
-        chunks.dedup();
-        chunks
+    fn place(&mut self, players: impl Iterator<Item = (u32, Option<(i32, i32)>)>) {
+        for (player, chunk) in players {
+            match chunk {
+                Some(chunk) => self.players.insert(player, chunk),
+                None => self.players.remove(&player),
+            };
+        }
+    }
+
+    fn slots_after(&self, batch: u64) -> u64 {
+        let size = self.sizes.iter().rfind(|size| size.0 <= batch);
+        size.map_or(TICKET_SET_CAPACITY, |size| size.1)
     }
 }
 
@@ -80,7 +102,20 @@ impl DecorationOrder {
         radius: i32,
         decorated: impl Fn(i32, i32) -> bool,
     ) {
-        for (x, z) in order_with(center, radius, self.ticket_slots()) {
+        // The same area again: for the moves that led to it, not for those since.
+        let again = self.ranked.as_ref();
+        let again = again.filter(|r| (r.center, r.radius) == (center, radius));
+        let batch = again.map_or(self.batch, |ranked| ranked.batch);
+        let tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
+        let slots = tickets.slots_after(batch);
+        drop(tickets);
+        self.ranked = Some(Ranked {
+            center,
+            radius,
+            batch,
+            slots,
+        });
+        for (x, z) in order_with(center, radius, slots) {
             if !decorated(x, z) {
                 self.rank.insert((x, z), self.next);
                 self.next += 1;
@@ -97,35 +132,55 @@ impl DecorationOrder {
         }
     }
 
-    /// The chunks the level's players are in now, given every tick: a long jump, or several
-    /// players at once, grows the ticket map. `here` are the players this part of the level
-    /// knows of (None: not in the level), and `gone` says which of the others have left it.
-    pub fn move_players(
+    /// Where the players of a part of the level with a thread of its own are now (None: not in the
+    /// level), given at each of its ticks. The next [`Self::count_moves`] counts it.
+    pub fn move_players(&mut self, here: impl Iterator<Item = (u32, Option<(i32, i32)>)>) {
+        let mut tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
+        tickets.place(here);
+        self.batch = tickets.batches + 1;
+    }
+
+    /// Counts the whole level's moves since the last call, once a server tick: a long jump, or
+    /// several players at once, grows the ticket map. `here` are the players no other part gives,
+    /// and `gone` says which of the others have left the level.
+    pub fn count_moves(
         &mut self,
         here: impl Iterator<Item = (u32, Option<(i32, i32)>)>,
         gone: impl Fn(u32) -> bool,
     ) {
         let mut tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
-        let old = tickets.chunks();
         tickets.players.retain(|&player, _| !gone(player));
-        for (player, chunk) in here {
-            match chunk {
-                Some(chunk) => tickets.players.insert(player, chunk),
-                None => tickets.players.remove(&player),
-            };
-        }
-        let new = tickets.chunks();
-        if old != new {
-            let slots = tickets.capacity.max(TICKET_SET_CAPACITY);
-            let changed = changed_chunks(&old, &new, slots / 4 * 3);
-            tickets.capacity = grown_capacity(slots, changed);
+        tickets.place(here);
+        tickets.batches += 1;
+        self.batch = tickets.batches;
+        let mut now: Vec<_> = tickets.players.values().copied().collect();
+        now.sort_unstable();
+        now.dedup();
+        if now != tickets.counted {
+            let slots = tickets.slots_after(self.batch);
+            let changed = changed_chunks(&tickets.counted, &now, slots / 4 * 3);
+            let grown = grown_capacity(slots, changed);
+            if grown != slots {
+                tickets.sizes.push((self.batch, grown));
+            }
+            tickets.counted = now;
         }
     }
 
-    /// Slots of `PlayerTicketTracker.toUpdateFromLevel` after the moves so far.
+    /// Whether the moves that led to the last [`Self::reassign`] have grown the ticket map since,
+    /// as they can in a part of a level that ranks before they are counted: the same area is then
+    /// to be ranked again. Other moves leave queued tickets as they are.
+    pub fn outgrown(&self) -> bool {
+        let tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
+        self.ranked
+            .as_ref()
+            .is_some_and(|ranked| ranked.slots != tickets.slots_after(ranked.batch))
+    }
+
+    /// Slots of `PlayerTicketTracker.toUpdateFromLevel` after the moves counted so far.
     pub fn ticket_slots(&self) -> u64 {
         let tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
-        tickets.capacity.max(TICKET_SET_CAPACITY)
+        tickets.slots_after(tickets.batches)
     }
 
     /// Rank a chunk that no ticket reached (forced or extra areas), after
@@ -271,10 +326,9 @@ fn changed_chunks(old: &[(i32, i32)], new: &[(i32, i32)], enough: u64) -> u64 {
     changed
 }
 
-/// The slots of a fastutil open hash map (load factor 0.75) of `capacity` slots
-/// (at least [`TICKET_SET_CAPACITY`]) after holding `entries`.
-fn grown_capacity(capacity: u64, entries: u64) -> u64 {
-    let mut slots = capacity.max(TICKET_SET_CAPACITY);
+/// The slots of a fastutil open hash map (load factor 0.75) of `slots` slots after holding
+/// `entries`.
+fn grown_capacity(mut slots: u64, entries: u64) -> u64 {
     while entries > slots / 4 * 3 {
         slots *= 2;
     }
@@ -638,10 +692,10 @@ mod tests {
     #[test]
     fn a_long_jump_grows_the_ticket_map_as_vanilla() {
         let mut order = DecorationOrder::default();
-        order.move_players([(1, Some((-33, 4)))].into_iter(), |_| false);
+        order.count_moves([(1, Some((-33, 4)))].into_iter(), |_| false);
         order.reassign((-33, 4), 8, |_, _| false);
         let spawn: std::collections::HashSet<_> = order.ordered().into_iter().collect();
-        order.move_players([(1, Some((-73, -27)))].into_iter(), |_| false);
+        order.count_moves([(1, Some((-73, -27)))].into_iter(), |_| false);
         order.reassign((-73, -27), 8, |x, z| spawn.contains(&(x, z)));
         let rank = |(dx, dz): (i32, i32)| order.rank(-73 + dx, -27 + dz).unwrap();
         for (first, then) in [
@@ -651,6 +705,45 @@ mod tests {
             ((-3, 1), (-1, 3)),
         ] {
             assert!(rank(first) < rank(then), "{first:?} before {then:?}");
+        }
+    }
+
+    /// Two parts of a level move a player each in one tick, in either order. Trading places moves
+    /// nobody far; a jump does, and is ranked again once it is counted.
+    #[test]
+    fn parts_of_a_level_count_their_moves_together() {
+        for swapped in [false, true] {
+            let mut level = DecorationOrder::default();
+            let mut parts = [level.fork(), level.fork()];
+            let mut tick = |level: &mut DecorationOrder, mut moves: [(usize, (i32, i32)); 2]| {
+                if swapped {
+                    moves.reverse();
+                }
+                for (part, chunk) in moves {
+                    parts[part].move_players([(part as u32, Some(chunk))].into_iter());
+                    parts[part].reassign(chunk, 8, |_, _| false);
+                }
+                level.count_moves(std::iter::empty(), |_| false);
+                (level.ticket_slots(), [0, 1].map(|p| parts[p].outgrown()))
+            };
+            // One after the other, so that joining does not grow the map either.
+            level.count_moves([(0, Some((0, 0)))].into_iter(), |_| false);
+            assert_eq!(
+                tick(&mut level, [(0, (0, 0)), (1, (1000, 0))]),
+                (8192, [false; 2])
+            );
+            assert_eq!(
+                tick(&mut level, [(0, (1020, 0)), (1, (0, 0))]),
+                (8192, [false; 2])
+            );
+            assert_eq!(
+                tick(&mut level, [(0, (5000, 0)), (1, (0, 0))]),
+                (16_384, [true, false])
+            );
+            assert_eq!(
+                tick(&mut level, [(0, (5000, 0)), (1, (0, 0))]),
+                (16_384, [false; 2])
+            );
         }
     }
 
