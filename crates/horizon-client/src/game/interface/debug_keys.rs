@@ -541,12 +541,12 @@ impl Game<'_> {
                 d.fact(Group::SystemSpecs, "Window", window);
             }
             if cfg!(windows) {
-                let dxgi = info.backend == wgpu::Backend::Dx12;
-                d.fact(
-                    Group::SystemSpecs,
-                    "DXGI",
-                    Fact::default().value(if dxgi { "On" } else { "Off" }),
-                );
+                let dxgi = match r.swapchain_route() {
+                    Some("DXGI") => "On",
+                    Some(_) => "Off",
+                    None => "Unknown",
+                };
+                d.fact(Group::SystemSpecs, "DXGI", Fact::default().value(dxgi));
             }
             // Horizon's own: Dynamic Resolution's scale, which moves on its own.
             if self.settings.horizon.dynamic_resolution {
@@ -1198,7 +1198,9 @@ impl Game<'_> {
             if m.removed || m.is_invisible() {
                 continue;
             }
-            let pos = at(m.previous, m.position);
+            let pose = m.presentation_pose();
+            let feet = pose.position(alpha);
+            let pos = feet.components();
             let view = (
                 lerpf(m.previous_head_pitch, m.head_pitch),
                 lerpf(m.previous_head_yaw, m.head_yaw),
@@ -1206,7 +1208,7 @@ impl Game<'_> {
             // `EntityHitboxDebugRenderer.showHitboxes` draws the entity's AABB,
             // not its dimensions: an open shulker's box grows past the 1x1x1
             // that its width and height describe.
-            let b = m.bounds_at(Vec3::new(pos[0], pos[1], pos[2]));
+            let b = m.bounds_at(feet);
             let (min, max) = (b.min_position(), b.max_position());
             // The slab under a rider: `vehicle.getPassengerRidingPosition(this)`
             // plus this entity's trip offset, from the seat `positionRider`
@@ -1218,9 +1220,9 @@ impl Game<'_> {
                     .map(|(_, y_off, vbox)| {
                         let (vmin, vmax) = (vbox.min_position(), vbox.max_position());
                         let riding = [
-                            (vmin.x + vmax.x) / 2.0 + (pos[0] - m.position.x),
+                            (vmin.x + vmax.x) / 2.0 + (pos[0] - pose.current().x),
                             pos[1] + y_off,
-                            (vmin.z + vmax.z) / 2.0 + (pos[2] - m.position.z),
+                            (vmin.z + vmax.z) / 2.0 + (pos[2] - pose.current().z),
                         ];
                         (riding, (vmax.x - vmin.x) as f32, (max.x - min.x) as f32)
                     });

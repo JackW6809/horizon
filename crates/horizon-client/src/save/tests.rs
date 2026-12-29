@@ -8094,3 +8094,113 @@ fn an_upgrade_that_does_not_list_features_keeps_the_saved_ones() {
         assert_eq!(proto.decorated, decorated, "{target}: {rerun}");
     }
 }
+
+#[test]
+fn old_chunk_search_keeps_gameplay_regions_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(dir.path().to_owned(), LevelShape::OVERWORLD);
+    write_old_record(
+        &save,
+        "region",
+        Tag::compound([("DataVersion", Tag::Int(3465))]),
+    );
+    let local = Arc::downgrade(
+        save.regions.lock().unwrap().regions[&(0, 0)]
+            .0
+            .as_ref()
+            .unwrap(),
+    );
+    for x in 1..=super::MAX_OPEN_REGIONS as i32 {
+        assert!(!save.is_old_chunk(x * 37, 0));
+    }
+    assert!(
+        local.upgrade().is_some(),
+        "the search evicted the loaded region"
+    );
+}
+
+#[test]
+fn old_chunk_search_follows_pending_and_flushed_rewrites() {
+    let dir = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(dir.path().to_owned(), LevelShape::OVERWORLD);
+    let at = (-33, 63);
+    assert!(!save.is_old_chunk(at.0, at.1));
+    let record = |version| {
+        Record::Tag(Arc::new(NamedTag {
+            name: "".into(),
+            tag: Tag::compound([
+                ("DataVersion", Tag::Int(version)),
+                ("xPos", Tag::Int(at.0)),
+                ("zPos", Tag::Int(at.1)),
+                ("Status", string("minecraft:full")),
+            ]),
+        }))
+    };
+    for (replacement, old) in [
+        (record(3465), true),
+        (record(WORLD_DATA_VERSION), false),
+        (record(3465), true),
+        (Record::Delete, false),
+    ] {
+        let batch = save
+            .register(Folder::Region, vec![(at, replacement)], Vec::new())
+            .unwrap();
+        assert_eq!(save.is_old_chunk(at.0, at.1), old);
+        save.submit(batch).unwrap();
+        save.flush().unwrap();
+        assert_eq!(save.is_old_chunk(at.0, at.1), old);
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn old_chunk_search_refreshes_a_scanned_region_after_an_upgrade() {
+    use crate::{assets::Assets, biome::Biomes, old_world::SavedOldWorld};
+    use horizon_world::worldgen::{blending::OldWorld, generator::GeneratorData};
+
+    let root = PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").expect("resources"));
+    let assets = Assets::load(&root).unwrap();
+    let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
+        root.clone(),
+    ))
+    .unwrap();
+    let data = GeneratorData::load(&root.join("worldgen"), assets.registry).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let save = Arc::new(SaveDir::new(dir.path().to_owned(), LevelShape::OVERWORLD));
+    write_old_record(
+        &save,
+        "region",
+        Tag::compound([("DataVersion", Tag::Int(3465))]),
+    );
+    let world = SavedOldWorld::new(save.clone(), Arc::new(assets), Arc::new(biomes), data);
+    assert!(world.is_old_chunk_around(ChunkPos::new(0, 0), 0));
+    assert!(world.is_old_chunk(0, 0));
+    for (replacement, old) in [
+        (
+            Record::Tag(Arc::new(NamedTag {
+                name: "".into(),
+                tag: Tag::compound([("DataVersion", Tag::Int(WORLD_DATA_VERSION))]),
+            })),
+            false,
+        ),
+        (
+            Record::Tag(Arc::new(NamedTag {
+                name: "".into(),
+                tag: Tag::compound([
+                    ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
+                    ("blending_data", Tag::Compound(Default::default())),
+                ]),
+            })),
+            true,
+        ),
+        (Record::Delete, false),
+    ] {
+        let batch = save
+            .register(Folder::Region, vec![((0, 0), replacement)], Vec::new())
+            .unwrap();
+        assert_eq!(world.is_old_chunk(0, 0), old);
+        save.submit(batch).unwrap();
+        save.flush().unwrap();
+        assert_eq!(world.is_old_chunk(0, 0), old);
+    }
+}
