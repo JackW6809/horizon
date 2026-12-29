@@ -107,7 +107,6 @@ impl ChunkGenerator for Empty {
 #[cfg(unix)]
 #[test]
 fn a_stand_in_is_not_written_over_a_record_that_may_be_whole() {
-    use std::os::unix::fs::PermissionsExt;
     let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES").map(PathBuf::from) else {
         return;
     };
@@ -139,7 +138,19 @@ fn a_stand_in_is_not_written_over_a_record_that_may_be_whole() {
     drop(region);
     let written = fs::read(&external).unwrap();
 
-    let mode = |mode| fs::set_permissions(&external, fs::Permissions::from_mode(mode)).unwrap();
+    // A link to itself does not open for anyone, root included.
+    let aside = folder.join("aside");
+    let block = || {
+        fs::rename(&external, &aside).unwrap();
+        std::os::unix::fs::symlink(&external, &external).unwrap();
+    };
+    let unblock = || {
+        // What a save wrote meanwhile stays.
+        if external.is_symlink() {
+            fs::remove_file(&external).unwrap();
+            fs::rename(&aside, &external).unwrap();
+        }
+    };
     let (assets, biomes) = (Arc::new(assets), Arc::new(biomes));
     let open = || Persistent {
         inner: Arc::new(Empty),
@@ -164,55 +175,51 @@ fn a_stand_in_is_not_written_over_a_record_that_may_be_whole() {
         saved.unwrap();
         world.save.flush().unwrap();
     };
-    mode(0o000);
-    // Root reads it all the same.
-    if fs::File::open(&external).is_err() {
-        let world = open();
-        let chunk = stand_in(&world);
-        // Saved before anything reads the record again, then after a load gets it.
-        save(&world, &chunk, false);
-        save(&world, &chunk, true);
-        mode(0o644);
+    block();
+    let world = open();
+    let chunk = stand_in(&world);
+    // Saved before anything reads the record again, then after a load gets it.
+    save(&world, &chunk, false);
+    save(&world, &chunk, true);
+    unblock();
+    assert!(fs::read(&external).unwrap() == written, "written over");
+    assert!(world.load(20, 20).is_some());
+    for later in [false, true] {
+        save(&world, &chunk, later);
         assert!(fs::read(&external).unwrap() == written, "written over");
-        assert!(world.load(20, 20).is_some());
-        for later in [false, true] {
-            save(&world, &chunk, later);
-            assert!(fs::read(&external).unwrap() == written, "written over");
-        }
-
-        // Two streamers at once: what one could not read says nothing about the other's.
-        let world = open();
-        let read = world.proto(&mut (), 20, 20);
-        mode(0o000);
-        let unread = world.proto(&mut (), 20, 20);
-        mode(0o644);
-        let finish = |proto| {
-            let mut chunk = world.finish(proto);
-            world.read_entities(&mut chunk);
-            chunk
-        };
-        assert!(!finish(read).stand_in, "marked by the other's failed read");
-        assert!(world.load(20, 20).is_some());
-        assert!(finish(unread).stand_in, "cleared by the other's read");
-
-        for (later, block) in [
-            (false, "minecraft:gold_block"),
-            (true, "minecraft:diamond_block"),
-        ] {
-            let world = open();
-            let mut chunk = world.load(20, 20).unwrap();
-            mode(0o000);
-            assert!(world.load(20, 20).is_none());
-            mode(0o644);
-            let block = assets.registry.default_state(block).unwrap().0;
-            chunk.set(5, 70, 5, block);
-            save(&world, &chunk, later);
-            let saved = open().load(20, 20).unwrap();
-            assert_eq!(saved.get(5, 70, 5), block, "the player's edit is lost");
-            assert_eq!(saved.get(1, 64, 2), chest);
-        }
     }
-    mode(0o644);
+
+    // Two streamers at once: what one could not read says nothing about the other's.
+    let world = open();
+    let read = world.proto(&mut (), 20, 20);
+    block();
+    let unread = world.proto(&mut (), 20, 20);
+    unblock();
+    let finish = |proto| {
+        let mut chunk = world.finish(proto);
+        world.read_entities(&mut chunk);
+        chunk
+    };
+    assert!(!finish(read).stand_in, "marked by the other's failed read");
+    assert!(world.load(20, 20).is_some());
+    assert!(finish(unread).stand_in, "cleared by the other's read");
+
+    for (later, name) in [
+        (false, "minecraft:gold_block"),
+        (true, "minecraft:diamond_block"),
+    ] {
+        let world = open();
+        let mut chunk = world.load(20, 20).unwrap();
+        block();
+        assert!(world.load(20, 20).is_none());
+        unblock();
+        let edit = assets.registry.default_state(name).unwrap().0;
+        chunk.set(5, 70, 5, edit);
+        save(&world, &chunk, later);
+        let saved = open().load(20, 20).unwrap();
+        assert_eq!(saved.get(5, 70, 5), edit, "the player's edit is lost");
+        assert_eq!(saved.get(1, 64, 2), chest);
+    }
     fs::write(&external, b"not zlib").unwrap();
     let world = open();
     let chunk = stand_in(&world);
