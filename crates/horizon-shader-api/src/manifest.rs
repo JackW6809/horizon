@@ -429,6 +429,9 @@ pub struct Shadow {
     /// Standalone terrain shadow fragment function. Absent keeps engine coverage.
     #[serde(default)]
     pub file: Option<String>,
+    /// Optional coverage function shared by opaque and retained entity casters.
+    #[serde(default)]
+    pub entity_file: Option<String>,
     /// The map's side, in texels.
     #[serde(default = "default_shadow_resolution")]
     pub resolution: u32,
@@ -465,6 +468,7 @@ impl Default for Shadow {
     fn default() -> Self {
         Shadow {
             file: None,
+            entity_file: None,
             resolution: default_shadow_resolution(),
             distance: default_shadow_distance(),
             solid_materials: Vec::new(),
@@ -581,7 +585,7 @@ pub struct ParticleLight {
 
 /// `[[entity_materials]]`: `EntityInput.entity_material` is `id` on the entities of the types
 /// `entities` names, the block entities of the blocks `block_entities` names and the items
-/// `items` names.
+/// `items` names. Item-only entries also supply `frame.held_item` without an entity stage.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct EntityMaterial {
@@ -784,6 +788,9 @@ pub struct Stage {
     /// when the option's value is in `values`.
     #[serde(default)]
     pub clouds: Option<SkyClouds>,
+    /// Draw the native sky in place of the tiled End skybox. Absent means false.
+    #[serde(default)]
+    pub end_sky: Option<bool>,
     /// The sky stage only: whether Minecraft's sun still draws over the sky (true when absent);
     /// false for a pack whose sky draws its own.
     #[serde(default)]
@@ -1544,6 +1551,7 @@ impl Manifest {
             .shared
             .iter()
             .chain(raw.shadow.iter().filter_map(|s| s.file.as_ref()))
+            .chain(raw.shadow.iter().filter_map(|s| s.entity_file.as_ref()))
             .chain(stages.flat_map(|s| s.files.iter().chain(std::iter::once(&s.file))))
         {
             if !crate::package::plain_path(file) || !file.ends_with(".wgsl") {
@@ -1552,6 +1560,7 @@ impl Manifest {
         }
         let sky_only = |s: &Stage| {
             s.clouds.is_some()
+                || s.end_sky.is_some()
                 || s.sun.is_some()
                 || s.moon.is_some()
                 || s.stars.is_some()
@@ -1572,7 +1581,7 @@ impl Manifest {
             .any(sky_only)
         {
             return Err(err(
-                "`clouds`, `sun`, `moon`, `stars`, `sun_path_rotation`, `sun_path_rotation_option`, \
+                "`end_sky`, `clouds`, `sun`, `moon`, `stars`, `sun_path_rotation`, `sun_path_rotation_option`, \
                  `moon_period` and `moon_period_option` are keys of [sky] only"
                     .into(),
             ));
@@ -1888,7 +1897,12 @@ impl Manifest {
         {
             return Err(err("a [[lights]] entry needs blocks".into()));
         }
-        if !raw.entity_materials.is_empty() && raw.entity.is_none() {
+        if raw.entity.is_none()
+            && raw
+                .entity_materials
+                .iter()
+                .any(|m| !m.entities.is_empty() || !m.block_entities.is_empty())
+        {
             return Err(err(
                 "no stage reads the entity materials: give it an [entity]".into(),
             ));
@@ -2367,6 +2381,7 @@ impl Manifest {
             .shared
             .iter()
             .chain(self.shadow.iter().filter_map(|s| s.file.as_ref()))
+            .chain(self.shadow.iter().filter_map(|s| s.entity_file.as_ref()))
             .chain(stages.flat_map(|s| s.files.iter().chain(std::iter::once(&s.file))))
         {
             if !files.contains(&file.as_str()) {

@@ -144,8 +144,8 @@ use horizon_client::{
     audio::Audio,
     biome::Biomes,
     block_entity_render::{
-        self, BlockEntityRenderer, CacheOptions, Scene as BlockEntityScene, SkullWorld,
-        StaticCacheFrameStats, StaticSectionSnapshot, StillSkullFrame,
+        self, BlockEntityRenderer, Scene as BlockEntityScene, SkullWorld, StaticCacheFrameStats,
+        StaticSectionSnapshot, StillSkullFrame,
     },
     blocks::{BlockFacts, Fluid},
     clock::FixedStep,
@@ -980,6 +980,9 @@ pub struct PackResources {
     polytone_colors: Arc<horizon_client::pack_palette::PackColors>,
     /// Whether any active local or server resource pack prevents leaf culling.
     pub(crate) packs_override_leaves: bool,
+    /// The same check with the pack and reason for the graphics screen. The mesher's
+    /// boolean above is also a field native mods can declare.
+    leaf_culling: horizon_assets::resource_source::LeafCullingSupport,
 }
 
 /// A quick craft drag as the screen draws it: each dragged slot's count and
@@ -1379,6 +1382,7 @@ struct Game<'a> {
     open_container_slots: Option<((i32, i32, i32), usize)>,
     /// Open workstation menu (enchanting table, anvil, ...).
     station: Option<stations::Station>,
+    hovered_tooltip: Option<Box<stations::HoveredTooltip>>,
     /// Status effects and thrown potions (game/items/potions.rs).
     potions: potions::PotionState,
     scratch_slot: Option<ItemStack>,
@@ -5737,7 +5741,6 @@ impl Game<'_> {
             horizon_client::spans::time("tick_item_frames", || self.tick_item_frames());
             self.tick_explicit_knots();
             self.tick_summoned_eyes();
-            // Each vehicle, stand, rocket, TNT and orb handles its portal as its own tick opens.
             span("vehicle_portals", || self.handle_vehicle_portals());
             self.ordered_before(ordered_tick::Batch::ArmorStands)?;
             // Stands an earlier-joined shulker can reach wait for the mobs
@@ -5752,9 +5755,9 @@ impl Game<'_> {
             })?;
             horizon_client::spans::time("tick_cushions", || self.tick_cushions());
             self.ordered_before(ordered_tick::Batch::Boats)?;
-            horizon_client::spans::time("tick_boats", || self.tick_boats());
+            horizon_client::spans::time("tick_boats", || self.tick_ordered_boats())?;
             self.ordered_before(ordered_tick::Batch::Carts)?;
-            horizon_client::spans::time("tick_carts", || self.tick_carts());
+            horizon_client::spans::time("tick_carts", || self.tick_ordered_carts())?;
             self.tick_vehicle_watch();
             horizon_client::spans::time("tick_lecterns", || self.tick_lecterns());
             horizon_client::spans::time("tick_maps", || self.tick_maps());
@@ -5774,14 +5777,7 @@ impl Game<'_> {
                 self.handle_entity_portals();
                 self.handle_end_gateway_portals();
             });
-            self.ordered_before(ordered_tick::Batch::Items)?;
-            let original_item_moves =
-                horizon_client::spans::time("tick_items", || self.tick_items());
-            if self.remote.is_none() {
-                span("hoppers_catch_items", || {
-                    self.hoppers_catch_items(&original_item_moves)
-                });
-            }
+            self.items_before_mobs()?;
             // Merged, burnt, despawned or picked up.
             span("mods_leaves_flush", || self.native_leaves_flush());
             span("mods_joins_flush", || self.native_joins_flush(false, 0));
@@ -5850,7 +5846,7 @@ impl Game<'_> {
             // general rows (arismoko/horizon#792), then the mobile kinds' remainder.
             self.ordered_before(ordered_tick::Batch::General)?;
             horizon_client::spans::time("tick_general", || self.tick_general())?;
-            // Orbs, primed TNT and falling blocks still to tick, in join order.
+            // Any remaining ordered entities, including late item turns.
             self.finish_ordered_ticks()?;
             horizon_client::spans::time("tick_experience", || self.tick_experience());
             // Merged, despawned or picked up.
@@ -6345,15 +6341,6 @@ impl Game<'_> {
                     .map(|draw| draw as &dyn horizon_client::block_entity_render::Submission),
                 simple_from: self.settings.horizon.simple_distant_decorations,
             };
-            let block_entity_cache = CacheOptions {
-                shulker_boxes: self.settings.horizon.cache_shulker_boxes,
-                signs: self.settings.horizon.cache_signs,
-                decorated_pots: self.settings.horizon.cache_decorated_pots,
-                bells: self.settings.horizon.cache_bells,
-                chests: self.settings.horizon.cache_chests,
-                banners: self.settings.horizon.cache_banners,
-                copper_golem_statues: self.settings.horizon.cache_copper_golem_statues,
-            };
             // Entity occlusion is for ordinary entity meshes. Block entities
             // already have section and per-block frustum culling; routing them
             // through the per-vertex occlusion callback both repeats that work
@@ -6370,41 +6357,35 @@ impl Game<'_> {
                 let section_revision = |pos| r.block_entity_section_revision(pos);
                 static_block_entity_stats = if let Some(shadow_only_at) = &shadow_only_at {
                     let visible = camera_list.into_iter().chain(shadow_only.iter().copied());
-                    self.res
-                        .block_entity_render()
-                        .render_with_cache_options_and_callbacks(
-                            &scene,
-                            visible,
-                            block_entity_cache,
-                            r.block_entity_revision(),
-                            Some(&section_revision),
-                            &mut out,
-                            |pos, state, start| {
-                                self.mark_block_entity(start, state);
-                                self.mark_motion(start, motion_block_entity(pos));
-                            },
-                            |pos, _, start, out| {
-                                if shadow_only_at.contains(&pos) {
-                                    self.hide_spans_from(start, out.len());
-                                }
-                            },
-                        )
+                    self.res.block_entity_render().render_cached_with_callbacks(
+                        &scene,
+                        visible,
+                        r.block_entity_revision(),
+                        Some(&section_revision),
+                        &mut out,
+                        |pos, state, start| {
+                            self.mark_block_entity(start, state);
+                            self.mark_motion(start, motion_block_entity(pos));
+                        },
+                        |pos, _, start, out| {
+                            if shadow_only_at.contains(&pos) {
+                                self.hide_spans_from(start, out.len());
+                            }
+                        },
+                    )
                 } else {
-                    self.res
-                        .block_entity_render()
-                        .render_with_cache_options_and_callbacks(
-                            &scene,
-                            camera_blocks(),
-                            block_entity_cache,
-                            r.block_entity_revision(),
-                            Some(&section_revision),
-                            &mut out,
-                            |pos, state, start| {
-                                self.mark_block_entity(start, state);
-                                self.mark_motion(start, motion_block_entity(pos));
-                            },
-                            |_, _, _, _| {},
-                        )
+                    self.res.block_entity_render().render_cached_with_callbacks(
+                        &scene,
+                        camera_blocks(),
+                        r.block_entity_revision(),
+                        Some(&section_revision),
+                        &mut out,
+                        |pos, state, start| {
+                            self.mark_block_entity(start, state);
+                            self.mark_motion(start, motion_block_entity(pos));
+                        },
+                        |_, _, _, _| {},
+                    )
                 };
             } else if r.instances_still_skulls() {
                 // Still skulls and heads are kept and drawn as instances; the rest goes on.
@@ -6433,11 +6414,6 @@ impl Game<'_> {
                     |sections| renderer.still_skulls(&scene, &skull_world, sections.into_iter()),
                 );
                 still_skulls = frame;
-                let candidates = if block_entity_cache.any_model_cache() {
-                    candidates
-                } else {
-                    Vec::new()
-                };
                 (
                     static_block_entities,
                     visible_static_block_entity_sections,
@@ -6448,7 +6424,6 @@ impl Game<'_> {
                         .iter()
                         .filter(|block| self.block_entity_section_reached(&reach, block)),
                     candidates.iter(),
-                    block_entity_cache,
                     r.block_entity_revision(),
                     section_revision,
                     &mut out,
@@ -6473,7 +6448,7 @@ impl Game<'_> {
                     static_block_entities,
                     visible_static_block_entity_sections,
                     static_block_entity_stats,
-                ) = if block_entity_cache.any_model_cache() {
+                ) = {
                     let (visible, candidates) = r.block_entities_for_gpu_cache(
                         self.settings.chunk_fade,
                         camera,
@@ -6481,23 +6456,12 @@ impl Game<'_> {
                         &reach,
                         |pos, state| self.live_block_entity_render(pos, state),
                     );
-                    renderer.render_with_gpu_cache_options(
+                    renderer.render_with_gpu_cache(
                         &scene,
                         visible
                             .into_iter()
                             .filter(|block| self.block_entity_section_reached(&reach, block)),
                         candidates.into_iter(),
-                        block_entity_cache,
-                        r.block_entity_revision(),
-                        section_revision,
-                        &mut out,
-                    )
-                } else {
-                    renderer.render_with_gpu_cache_options(
-                        &scene,
-                        camera_blocks(),
-                        std::iter::empty(),
-                        block_entity_cache,
                         r.block_entity_revision(),
                         section_revision,
                         &mut out,
@@ -8312,7 +8276,6 @@ impl Game<'_> {
                     None,
                     None,
                     api,
-                    self.settings.horizon.translucent_batching,
                     self.settings.vsync,
                     &self.settings.horizon,
                     picked_pack,
@@ -9459,12 +9422,11 @@ impl Game<'_> {
         // spectator's view and third-person pullback, to identify nearby edits.
         self.flush_immediate_meshes(Some(block));
         // The camera inside an opaque block sees nothing through it: disable.
-        let cave_culling = self.settings.horizon.cave_culling
-            && !self
-                .res
-                .facts()
-                .get(self.world.drawn_block(block[0], block[1], block[2]))
-                .solid_render;
+        let cave_culling = !self
+            .res
+            .facts()
+            .get(self.world.drawn_block(block[0], block[1], block[2]))
+            .solid_render;
         // The cave culling search runs on its worker while the frame is prepared.
         if cave_culling
             && self.title.is_none()
@@ -12568,6 +12530,7 @@ impl<'a> Game<'a> {
             container: None,
             open_container_slots: None,
             station: None,
+            hovered_tooltip: None,
             potions: Default::default(),
             scratch_slot: None,
             mining: None,
