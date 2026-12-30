@@ -585,7 +585,7 @@ pub struct ParticleLight {
 
 /// `[[entity_materials]]`: `EntityInput.entity_material` is `id` on the entities of the types
 /// `entities` names, the block entities of the blocks `block_entities` names and the items
-/// `items` names.
+/// `items` names. Item-only entries also supply `frame.held_item` without an entity stage.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct EntityMaterial {
@@ -788,6 +788,9 @@ pub struct Stage {
     /// when the option's value is in `values`.
     #[serde(default)]
     pub clouds: Option<SkyClouds>,
+    /// Draw the native sky in place of the tiled End skybox. Absent means false.
+    #[serde(default)]
+    pub end_sky: Option<bool>,
     /// The sky stage only: whether Minecraft's sun still draws over the sky (true when absent);
     /// false for a pack whose sky draws its own.
     #[serde(default)]
@@ -1557,6 +1560,7 @@ impl Manifest {
         }
         let sky_only = |s: &Stage| {
             s.clouds.is_some()
+                || s.end_sky.is_some()
                 || s.sun.is_some()
                 || s.moon.is_some()
                 || s.stars.is_some()
@@ -1577,7 +1581,7 @@ impl Manifest {
             .any(sky_only)
         {
             return Err(err(
-                "`clouds`, `sun`, `moon`, `stars`, `sun_path_rotation`, `sun_path_rotation_option`, \
+                "`end_sky`, `clouds`, `sun`, `moon`, `stars`, `sun_path_rotation`, `sun_path_rotation_option`, \
                  `moon_period` and `moon_period_option` are keys of [sky] only"
                     .into(),
             ));
@@ -1893,7 +1897,12 @@ impl Manifest {
         {
             return Err(err("a [[lights]] entry needs blocks".into()));
         }
-        if !raw.entity_materials.is_empty() && raw.entity.is_none() {
+        if raw.entity.is_none()
+            && raw
+                .entity_materials
+                .iter()
+                .any(|m| !m.entities.is_empty() || !m.block_entities.is_empty())
+        {
             return Err(err(
                 "no stage reads the entity materials: give it an [entity]".into(),
             ));
