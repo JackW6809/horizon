@@ -291,9 +291,17 @@ fn old_world_leftovers_are_not_saved_again() {
         &["Equipment"],
     );
     kept(
-        &strip(r#"{id:"minecraft:horse",body_armor_item:{id:"a"}}"#),
-        &["body_armor_item"],
+        &strip(r#"{id:"minecraft:pig",Equipment:[{},{id:301s},{},{},{}],equipment:{feet:{}}}"#),
+        &["Equipment"],
     );
+    for equipment in ["", ",equipment:{body:{}}"] {
+        kept(
+            &strip(&format!(
+                r#"{{id:"minecraft:horse",body_armor_item:{{id:"a"}}{equipment}}}"#
+            )),
+            &["body_armor_item"],
+        );
+    }
     kept(
         &strip(r#"{id:"mod:ship_boat",Type:"oak",Dimension:0}"#),
         &["Type", "Dimension"],

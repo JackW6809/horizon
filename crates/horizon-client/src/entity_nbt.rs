@@ -444,14 +444,19 @@ pub fn strip_legacy_entity_keys(tag: &mut Tag) {
         remove_map(map, "Type");
     }
     // Only beside the slot that holds the armor now: never the only copy.
-    if matches!(path, "horse" | "llama" | "trader_llama")
-        && get_map(map, "equipment").is_some_and(|e| e.get("body").is_some())
-    {
+    if matches!(path, "horse" | "llama" | "trader_llama") && slot_is_filled(map, "body") {
         remove_map(map, "body_armor_item");
     }
 }
 
-/// Whether every item of the `Equipment` list from before 1.9 is in its slot of `equipment`
+/// Whether `equipment` holds an item in `slot`. One that differs from an old field's is newer.
+fn slot_is_filled(map: &Compound, slot: &str) -> bool {
+    get_map(map, "equipment")
+        .and_then(|equipment| equipment.get(slot)?.get("id"))
+        .is_some()
+}
+
+/// Whether every item of the `Equipment` list from before 1.9 has its slot of `equipment` filled
 /// (`EntityEquipmentToArmorAndHandFix`, then `EquipmentFormatFix`). Otherwise the list may be
 /// the only copy of an item.
 fn old_equipment_is_held(map: &Compound) -> bool {
@@ -459,12 +464,9 @@ fn old_equipment_is_held(map: &Compound) -> bool {
         return false;
     };
     let slots = ["mainhand", "feet", "legs", "chest", "head"];
-    let held = get_map(map, "equipment");
     items.iter().enumerate().all(|(i, item)| {
         matches!(item, Tag::Compound(c) if c.is_empty())
-            || slots
-                .get(i)
-                .is_some_and(|slot| held.and_then(|e| e.get(slot)).is_some())
+            || slots.get(i).is_some_and(|slot| slot_is_filled(map, slot))
     })
 }
 
