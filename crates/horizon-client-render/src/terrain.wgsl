@@ -84,6 +84,10 @@ override SPRITE_SPLIT: u32 = 2048u;
 // branch never taken costs Apple GPUs ~15% of a solid pixel's time (gfx.rs's
 // `SolidPipeline`).
 override HDR_LIGHTING: bool = true;
+// Whether the vertex shaders look for emissive overlays: OpenGL's go without until a pack or a
+// mod has some, since old Intel drivers run the loop very slowly even with an empty table
+// (native_emissive.rs's `wanted`).
+override EMISSIVE_LAYERS: bool = true;
 // A sprite sampled with the given gradients, from whichever array holds its layer.
 fn sprite_grad(uv: vec2<f32>, layer: u32, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     let l = i32(layer % SPRITE_SPLIT);
@@ -751,12 +755,23 @@ fn narrow_palette(w: vec3<u32>, slot: u32) -> vec4<u32> {
     return vec4(material.x, select(grays.x, grays.y, (gray_at & 1u) != 0u),
         material.y, material.z);
 }
+// With FULL in its first word the narrow record holds the box's flags, sides and
+// four lights. Only the material needs fetching, two pairs of words.
+fn narrow_indirect(w: vec3<u32>, slot: u32) -> Record {
+    if (w.x & 0x80000000u) == 0u {
+        return slot_record(slot + w.x);
+    }
+    let at = 3u * slot + ((w.z >> 16u) & 0x7fffu);
+    let a = arena_page[at];
+    let b = arena_page[at + 1u];
+    return Record(vec3(a, b.x), vec3(b.y | (w.z << 16u), w.y, w.x), slot);
+}
 // `narrow::wide_record`: the page's `r`th 12-byte record.
 fn narrow_record(r: u32) -> Record {
     let w = arena_three(3u * r);
     let slot = r >> 1u;
     if (w.z & 0x80000000u) != 0u {
-        return slot_record(slot + w.x);
+        return narrow_indirect(w, slot);
     }
     let palette = narrow_palette(w, slot);
     let hi = vec3(
@@ -852,8 +867,7 @@ fn narrow_corner(w: vec3<u32>, slot: u32, corner: u32) -> ArenaCorner {
         vec3(face_uv(palette.z, corner), palette.w | (face_light(light) << 16u), color),
         false, vec3(0.0));
 }
-fn slot_corner(slot: u32, corner: u32) -> SectionCorner {
-    let q = slot_record(slot);
+fn slot_corner(q: Record, corner: u32) -> SectionCorner {
     // `packed::FULL`: a box quad, or the quad's four vertices.
     if (q.hi.z & 0x80000000u) != 0u {
         return SectionCorner(full_corner(q.slot, q.lo, q.hi, corner), q.slot, true);
@@ -896,11 +910,11 @@ fn section_corner(vertex: u32) -> SectionCorner {
         let w = arena_three(3u * r);
         let slot = r >> 1u;
         if (w.z & 0x80000000u) != 0u {
-            return slot_corner(slot + w.x, corner);
+            return slot_corner(narrow_indirect(w, slot), corner);
         }
         return SectionCorner(narrow_corner(w, slot, corner), slot, true);
     }
-    return slot_corner((vertex - PACKED_BASE) >> 2u, corner);
+    return slot_corner(slot_record((vertex - PACKED_BASE) >> 2u), corner);
 }
 // The colour as the vertex fetch converts a Unorm8x4 attribute, bit for bit (Apple's M1:
 // times 1/255; `unpack4x8unorm` and the correctly rounded c / 255 each differ from it for
@@ -986,17 +1000,19 @@ fn terrain_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f3
     }
     // Let the whole draw skip loop setup when there are no overlays or dynamic lights.
     var emissive_layer = 0xffffffffu;
-    if globals.emissive_count.x != 0u {
-        // The pairs are sorted by base layer: stop at the first past this one.
-        let sprite_layer = layer & 0x7fffu;
-        for (var i = 0u; i < min(globals.emissive_count.x, 128u); i++) {
-            let pair = globals.emissive_layers[i];
-            if pair.x == sprite_layer {
-                emissive_layer = pair.y;
-                break;
-            }
-            if pair.x > sprite_layer {
-                break;
+    if EMISSIVE_LAYERS {
+        if globals.emissive_count.x != 0u {
+            // The pairs are sorted by base layer: stop at the first past this one.
+            let sprite_layer = layer & 0x7fffu;
+            for (var i = 0u; i < min(globals.emissive_count.x, 128u); i++) {
+                let pair = globals.emissive_layers[i];
+                if pair.x == sprite_layer {
+                    emissive_layer = pair.y;
+                    break;
+                }
+                if pair.x > sprite_layer {
+                    break;
+                }
             }
         }
     }
