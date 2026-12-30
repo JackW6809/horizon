@@ -449,10 +449,11 @@ pub fn strip_legacy_entity_keys(tag: &mut Tag) {
     }
 }
 
-/// Whether `equipment` holds an item in `slot`. One that differs from an old field's is newer.
+/// Whether `equipment` holds an item in `slot`. `ItemIdFix` makes an unknown id air, which is no
+/// item. One that differs from an old field's is newer.
 fn slot_is_filled(map: &Compound, slot: &str) -> bool {
     get_map(map, "equipment")
-        .and_then(|equipment| equipment.get(slot)?.get("id"))
+        .and_then(|equipment| item_from_nbt(equipment.get(slot)?))
         .is_some()
 }
 
