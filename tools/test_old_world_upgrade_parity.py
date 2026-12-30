@@ -550,7 +550,7 @@ def compare(version, vanilla_world, other_world, source, old, loaded):
         area = 'in' if key in loaded else 'out'
         every = block_differences(vanilla[key], other[key])
         different = [d for d in every if d[0] >= 0]
-        connected += [d for d in different if d[1][0] == d[2][0]]
+        connected += [d for d in different if d[1][0] == d[2][0] and not same_state(d[1], d[2])]
         below = [d for d in every if d[0] < 0]
         reshaped = [d for d in below if shape(d[1]) != shape(d[2])]
         for name, found in (('blocks', different), ('below', below), ('shape', reshaped)):
