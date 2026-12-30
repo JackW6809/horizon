@@ -2799,7 +2799,7 @@ fn mods(action: ModsCmd, as_json: bool) -> Result<(), String> {
                         "id": p.id, "slug": p.slug, "title": p.title, "summary": p.summary,
                         "author": p.author, "downloads": p.downloads, "page": p.page,
                         "license": p.license, "support": support.label(), "reason": support.reason(),
-                        "built_for": p.built_for,
+                        "built_for": p.built_for(),
                         "about": if p.source == SourceId::Horizon { horizon::trust_and_capabilities(&p.id, instance.as_ref()) } else { Vec::new() },
                     })
                 }).collect());
@@ -2811,7 +2811,7 @@ fn mods(action: ModsCmd, as_json: bool) -> Result<(), String> {
                     let support = p.support();
                     if p.source == SourceId::Horizon {
                         println!("{}  ({})  {}\n  {}", p.title, p.slug, p.author, p.summary);
-                        if let Some(target) = &p.built_for {
+                        if let Some(target) = p.built_for() {
                             println!("  {target}");
                         }
                         for line in horizon::trust_and_capabilities(&p.id, instance.as_ref()) {
@@ -3264,18 +3264,18 @@ fn instance(action: InstanceCmd, as_json: bool) -> Result<(), String> {
     };
     match action {
         InstanceCmd::List => {
-            let selected = instances::selected().id;
-            let all = instances::list();
+            let (all, total, _) = instances::listing();
+            let selected = &instances::selected_in(&all, &backend::Settings::load()).id;
             if as_json {
                 json(
                     all.iter()
-                        .map(|i| value(i, i.matches_home_id(&selected)))
+                        .map(|i| value(i, i.matches_home_id(selected)))
                         .collect(),
                 );
             } else {
                 all.iter()
-                    .for_each(|i| line(i, i.matches_home_id(&selected)));
-                if let Some(total) = total_line(&all, instances::total_played()) {
+                    .for_each(|i| line(i, i.matches_home_id(selected)));
+                if let Some(total) = total_line(&all, total) {
                     println!("{total}");
                 }
             }
